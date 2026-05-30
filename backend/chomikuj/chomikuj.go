@@ -108,10 +108,15 @@ func (f *Fs) Features() *fs.Features { return f.features }
 
 // List: dir = "" → root użytkownika, dir = "<folderId>" → podfolder
 func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+    // Normalize dir -> folderId
     folderId := 0
+    dir = strings.Trim(dir, "/")
     if dir != "" {
-        if id, err := strconv.Atoi(strings.Trim(dir, "/")); err == nil {
+        if id, err := strconv.Atoi(dir); err == nil {
             folderId = id
+        } else {
+            // non-numeric dir: treat as root for now
+            folderId = 0
         }
     }
 
@@ -120,20 +125,62 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
         "folderId":   strconv.Itoa(folderId),
         "ticks":      "0",
     })
-    if err != nil {
+    // postForm may return body even on non-200 for debugging; if no body and error, return it
+    if err != nil && len(respBody) == 0 {
         return nil, err
     }
-    html := string(respBody)
 
+    // Try JSON wrapper first: {"Status":1,"Html":null} or {"Status":1,"Html":"<...>"}
+    type folderResp struct {
+        Status int     `json:"Status"`
+        Html   *string `json:"Html"`
+    }
+    var fr folderResp
+    if json.Unmarshal(respBody, &fr) == nil {
+        fs.Debugf(f, "GetFolderChildrenHtml JSON Status=%d HtmlNil=%v", fr.Status, fr.Html == nil)
+        if fr.Status == 1 && fr.Html == nil {
+            // existing but empty folder
+            return fs.DirEntries{}, nil
+        }
+        if fr.Status == 1 && fr.Html != nil {
+            return f.parseFolderHtml(ctx, folderId, *fr.Html)
+        }
+        if fr.Status == 0 {
+            return nil, fs.ErrorDirNotFound
+        }
+        // fallthrough to try parsing raw body as HTML
+    }
+
+    // Not JSON or JSON unmarshal failed: treat respBody as raw HTML
+    html := string(respBody)
+    fs.Debugf(f, "GetFolderChildrenHtml folderId=%d response len=%d", folderId, len(html))
+    fs.Debugf(f, "GetFolderChildrenHtml snippet: %.400s", html)
+
+    // Quick checks for server-side "not found" or login page
+    lower := strings.ToLower(html)
+    if strings.Contains(lower, "folder not found") || strings.Contains(lower, "nie znaleziono") {
+        return nil, fs.ErrorDirNotFound
+    }
+    if strings.Contains(lower, "login") && strings.Contains(lower, "password") {
+        return nil, fmt.Errorf("chomikuj: not authenticated or token missing")
+    }
+
+    return f.parseFolderHtml(ctx, folderId, html)
+}
+
+// -------------------- helpery parsujące --------------------
+
+
+func (f *Fs) parseFolderHtml(ctx context.Context, folderId int, html string) (fs.DirEntries, error) {
     entries := make(fs.DirEntries, 0, 32)
 
+    // Regex patterns (tweak if HTML changes)
     folderRe := regexp.MustCompile(`(?i)data-folder-id=["']?(\d+)["']?[^>]*>(?:\s*<[^>]+>)*\s*([^<]+)\s*<`)
     folderAltRe := regexp.MustCompile(`(?i)href=["'][^"']*/folder/(\d+)["'][^>]*>([^<]+)</a>`)
-
     fileRe := regexp.MustCompile(`(?i)data-file-id=["']?(\d+)["']?[^>]*>(?:[\s\S]*?)class=["']?fileName["']?[^>]*>([^<]+)</`)
     fileAltRe := regexp.MustCompile(`(?i)data-id=["']?(\d+)["']?[^>]*title=["']([^"']+)["']`)
 
-    // FOLDERY
+    // FOLDERS
     seenFolders := map[string]bool{}
     for _, m := range folderRe.FindAllStringSubmatch(html, -1) {
         if len(m) < 3 {
@@ -145,11 +192,10 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
             continue
         }
         seenFolders[id] = true
-        d := fs.NewDir(id, time.Time{})
+        d := fs.NewDir(name, time.Time{})
         d.SetSize(0)
         entries = append(entries, d)
     }
-
     for _, m := range folderAltRe.FindAllStringSubmatch(html, -1) {
         if len(m) < 3 {
             continue
@@ -160,12 +206,12 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
             continue
         }
         seenFolders[id] = true
-        d := fs.NewDir(id, time.Time{})
+        d := fs.NewDir(name, time.Time{})
         d.SetSize(0)
         entries = append(entries, d)
     }
 
-    // PLIKI
+    // FILES
     seenFiles := map[string]bool{}
     for _, m := range fileRe.FindAllStringSubmatch(html, -1) {
         if len(m) < 3 {
@@ -237,13 +283,13 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
         entries = append(entries, obj)
     }
 
+    // If nothing found, return empty list (existing but empty folder)
     if len(entries) == 0 {
-        return nil, fs.ErrorDirNotFound
+        fs.Debugf(f, "parseFolderHtml: parsed 0 entries for folderId=%d; returning empty list", folderId)
+        return fs.DirEntries{}, nil
     }
     return entries, nil
 }
-
-// -------------------- helpery parsujące --------------------
 
 func parseSize(s string) (int64, error) {
     s = strings.TrimSpace(strings.ToUpper(s))
