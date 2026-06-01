@@ -108,63 +108,44 @@ func (f *Fs) Features() *fs.Features { return f.features }
 
 // List: dir = "" → root użytkownika, dir = "<folderId>" → podfolder
 func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
-    // Normalize dir -> folderId
-    folderId := 0
+    // Normalize dir -> folderId and path
     dir = strings.Trim(dir, "/")
+    folderId := 0 // You still need a real path-to-ID resolver here later!
+    
+    // 1. Construct the actual URL for the folder
+    // For root, it's just /username. For subfolders, it's /username/FolderName
+    folderPath := "/" + url.PathEscape(f.opt.Username)
     if dir != "" {
-        if id, err := strconv.Atoi(dir); err == nil {
-            folderId = id
-        } else {
-            // non-numeric dir: treat as root for now
-            folderId = 0
-        }
+        folderPath += "/" + url.PathEscape(dir)
     }
 
-    respBody, err := f.postForm(ctx, "/action/tree/GetFolderChildrenHtml", map[string]string{
-        "chomikName": f.opt.Username,
-        "folderId":   strconv.Itoa(folderId),
-        "ticks":      "0",
-    })
-    // postForm may return body even on non-200 for debugging; if no body and error, return it
-    if err != nil && len(respBody) == 0 {
+    // 2. GET the actual folder HTML page
+    req, err := http.NewRequestWithContext(ctx, "GET", baseURL+folderPath, nil)
+    if err != nil {
         return nil, err
     }
+    req.Header.Set("User-Agent", defaultUserAgent)
 
-    // Try JSON wrapper first: {"Status":1,"Html":null} or {"Status":1,"Html":"<...>"}
-    type folderResp struct {
-        Status int     `json:"Status"`
-        Html   *string `json:"Html"`
+    resp, err := f.client.Do(req)
+    if err != nil {
+        return nil, err
     }
-    var fr folderResp
-    if json.Unmarshal(respBody, &fr) == nil {
-        fs.Debugf(f, "GetFolderChildrenHtml JSON Status=%d HtmlNil=%v", fr.Status, fr.Html == nil)
-        if fr.Status == 1 && fr.Html == nil {
-            // existing but empty folder
-            return fs.DirEntries{}, nil
-        }
-        if fr.Status == 1 && fr.Html != nil {
-            return f.parseFolderHtml(ctx, folderId, *fr.Html)
-        }
-        if fr.Status == 0 {
-            return nil, fs.ErrorDirNotFound
-        }
-        // fallthrough to try parsing raw body as HTML
-    }
+    defer resp.Body.Close()
 
-    // Not JSON or JSON unmarshal failed: treat respBody as raw HTML
+    respBody, err := io.ReadAll(resp.Body)
+    if err != nil {
+        return nil, err
+    }
+    
     html := string(respBody)
-    fs.Debugf(f, "GetFolderChildrenHtml folderId=%d response len=%d", folderId, len(html))
-    fs.Debugf(f, "GetFolderChildrenHtml snippet: %.400s", html)
 
-    // Quick checks for server-side "not found" or login page
+    // Quick checks for server-side "not found"
     lower := strings.ToLower(html)
     if strings.Contains(lower, "folder not found") || strings.Contains(lower, "nie znaleziono") {
         return nil, fs.ErrorDirNotFound
     }
-    if strings.Contains(lower, "login") && strings.Contains(lower, "password") {
-        return nil, fmt.Errorf("chomikuj: not authenticated or token missing")
-    }
 
+    // 3. Pass the HTML to your parser
     return f.parseFolderHtml(ctx, folderId, html)
 }
 
@@ -172,123 +153,88 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 
 
 func (f *Fs) parseFolderHtml(ctx context.Context, folderId int, html string) (fs.DirEntries, error) {
-    entries := make(fs.DirEntries, 0, 32)
+	entries := make(fs.DirEntries, 0, 32)
 
-    // Regex patterns (tweak if HTML changes)
-    folderRe := regexp.MustCompile(`(?i)data-folder-id=["']?(\d+)["']?[^>]*>(?:\s*<[^>]+>)*\s*([^<]+)\s*<`)
-    folderAltRe := regexp.MustCompile(`(?i)href=["'][^"']*/folder/(\d+)["'][^>]*>([^<]+)</a>`)
-    fileRe := regexp.MustCompile(`(?i)data-file-id=["']?(\d+)["']?[^>]*>(?:[\s\S]*?)class=["']?fileName["']?[^>]*>([^<]+)</`)
-    fileAltRe := regexp.MustCompile(`(?i)data-id=["']?(\d+)["']?[^>]*title=["']([^"']+)["']`)
+	// 1. PARSE FOLDERS
+	// Matches things like: <a href="/binotaki/Dokumenty" rel="1" title="Dokumenty">
+	folderRe := regexp.MustCompile(`(?i)<a[^>]+href=["']/[^"']+/([^"']+)["'][^>]+rel=["'](\d+)["'][^>]*title=["']([^"']+)["']`)
+	seenFolders := map[string]bool{}
 
-    // FOLDERS
-    seenFolders := map[string]bool{}
-    for _, m := range folderRe.FindAllStringSubmatch(html, -1) {
-        if len(m) < 3 {
-            continue
-        }
-        id := strings.TrimSpace(m[1])
-        name := strings.TrimSpace(htmlUnescape(m[2]))
-        if id == "" || name == "" || seenFolders[id] {
-            continue
-        }
-        seenFolders[id] = true
-        d := fs.NewDir(name, time.Time{})
-        d.SetSize(0)
-        entries = append(entries, d)
-    }
-    for _, m := range folderAltRe.FindAllStringSubmatch(html, -1) {
-        if len(m) < 3 {
-            continue
-        }
-        id := strings.TrimSpace(m[1])
-        name := strings.TrimSpace(htmlUnescape(m[2]))
-        if id == "" || name == "" || seenFolders[id] {
-            continue
-        }
-        seenFolders[id] = true
-        d := fs.NewDir(name, time.Time{})
-        d.SetSize(0)
-        entries = append(entries, d)
-    }
+	for _, m := range folderRe.FindAllStringSubmatch(html, -1) {
+		id := strings.TrimSpace(m[2])
+		name := strings.TrimSpace(htmlUnescape(m[3]))
 
-    // FILES
-    seenFiles := map[string]bool{}
-    for _, m := range fileRe.FindAllStringSubmatch(html, -1) {
-        if len(m) < 3 {
-            continue
-        }
-        id := strings.TrimSpace(m[1])
-        name := strings.TrimSpace(htmlUnescape(m[2]))
-        if id == "" || name == "" || seenFiles[id] {
-            continue
-        }
-        seenFiles[id] = true
+		// Skip root or duplicate folders
+		if id == "" || id == "0" || name == "" || seenFolders[id] {
+			continue
+		}
+		seenFolders[id] = true
+		d := fs.NewDir(name, time.Time{})
+		d.SetSize(0)
+		entries = append(entries, d)
+	}
 
-        size := int64(0)
-        date := time.Time{}
+	// 2. PARSE FILES
+	// Split the HTML into chunks by the container class to isolate each file's data
+	blocks := strings.Split(html, "fileItemContainer")
+	seenFiles := map[string]bool{}
 
-        szRe := regexp.MustCompile(fmt.Sprintf(`(?i)data-file-id=["']?%s["']?[\s\S]*?class=["']?fileSize["']?[^>]*>\s*([^<]+)\s*<`, regexp.QuoteMeta(id)))
-        if sm := szRe.FindStringSubmatch(html); len(sm) >= 2 {
-            if b, err := parseSize(strings.TrimSpace(sm[1])); err == nil {
-                size = b
-            }
-        }
+	idRe := regexp.MustCompile(`(?i)fileIdContainer["'\s]*rel=["'](\d+)["']`)
+	nameRe := regexp.MustCompile(`(?i)class=["'][^"']*expanderHeader[^"']*["'][^>]*>([\s\S]*?)</a>`)
+	sizeRe := regexp.MustCompile(`(?i)<li><span>([\d.,]+\s*[A-Za-z]+)</span></li>`)
+	dateRe := regexp.MustCompile(`(?i)<span class=["']date["']>([^<]+)</span>`)
+	stripTagsRe := regexp.MustCompile(`<[^>]+>`) // To remove <span class="bold"> inside filenames
 
-        dateReLocal := regexp.MustCompile(fmt.Sprintf(`(?i)data-file-id=["']?%s["']?[\s\S]*?class=["']?fileDate["']?[^>]*>\s*([^<]+)\s*<`, regexp.QuoteMeta(id)))
-        if dm := dateReLocal.FindStringSubmatch(html); len(dm) >= 2 {
-            if t, err := tryParseDate(strings.TrimSpace(dm[1])); err == nil {
-                date = t
-            }
-        }
+	for _, block := range blocks[1:] { // skip the first chunk before the first file
+		idMatch := idRe.FindStringSubmatch(block)
+		if len(idMatch) < 2 {
+			continue
+		}
+		id := idMatch[1]
 
-        remote := fmt.Sprintf("%d/%s", folderId, id)
-        obj := &Object{
-            fsys:     f,
-            remote:   remote,
-            size:     size,
-            fileId:   mustAtoi(id),
-            modTime:  date,
-            fileName: name,
-        }
-        entries = append(entries, obj)
-    }
+		if seenFiles[id] {
+			continue
+		}
+		seenFiles[id] = true
 
-    for _, m := range fileAltRe.FindAllStringSubmatch(html, -1) {
-        if len(m) < 3 {
-            continue
-        }
-        id := strings.TrimSpace(m[1])
-        name := strings.TrimSpace(htmlUnescape(m[2]))
-        if id == "" || name == "" || seenFiles[id] {
-            continue
-        }
-        seenFiles[id] = true
+		name := ""
+		if nameMatch := nameRe.FindStringSubmatch(block); len(nameMatch) >= 2 {
+			// Strip inner HTML tags like <span class="bold">
+			cleanName := stripTagsRe.ReplaceAllString(nameMatch[1], "")
+			name = strings.TrimSpace(htmlUnescape(cleanName))
+		}
 
-        size := int64(0)
-        szRe := regexp.MustCompile(fmt.Sprintf(`(?i)data-id=["']?%s["']?[\s\S]*?class=["']?fileSize["']?[^>]*>\s*([^<]+)\s*<`, regexp.QuoteMeta(id)))
-        if sm := szRe.FindStringSubmatch(html); len(sm) >= 2 {
-            if b, err := parseSize(strings.TrimSpace(sm[1])); err == nil {
-                size = b
-            }
-        }
+		if name == "" {
+			continue
+		}
 
-        remote := fmt.Sprintf("%d/%s", folderId, id)
-        obj := &Object{
-            fsys:     f,
-            remote:   remote,
-            size:     size,
-            fileId:   mustAtoi(id),
-            fileName: name,
-        }
-        entries = append(entries, obj)
-    }
+		size := int64(0)
+		if sizeMatch := sizeRe.FindStringSubmatch(block); len(sizeMatch) >= 2 {
+			if b, err := parseSize(strings.TrimSpace(sizeMatch[1])); err == nil {
+				size = b
+			}
+		}
 
-    // If nothing found, return empty list (existing but empty folder)
-    if len(entries) == 0 {
-        fs.Debugf(f, "parseFolderHtml: parsed 0 entries for folderId=%d; returning empty list", folderId)
-        return fs.DirEntries{}, nil
-    }
-    return entries, nil
+		date := time.Time{}
+		if dateMatch := dateRe.FindStringSubmatch(block); len(dateMatch) >= 2 {
+			if t, err := tryParseDate(strings.TrimSpace(dateMatch[1])); err == nil {
+				date = t
+			}
+		}
+
+		remote := fmt.Sprintf("%d/%s", folderId, id)
+		obj := &Object{
+			fsys:     f,
+			remote:   remote,
+			size:     size,
+			fileId:   mustAtoi(id),
+			modTime:  date,
+			fileName: name,
+		}
+		entries = append(entries, obj)
+	}
+
+	return entries, nil
 }
 
 func parseSize(s string) (int64, error) {
@@ -542,9 +488,9 @@ func (f *Fs) Remove(ctx context.Context, remote string) error {
 
 func (f *Fs) Mkdir(ctx context.Context, dir string) error {
     _, err := f.postFormWithToken(ctx, "/action/FolderOptions/NewFolderAction", map[string]string{
-        "ChomikName":           f.opt.Username,
+        "ChomikName":           f.username, // już poprawne, z fetchChomikName
         "FolderName":           dir,
-        "FolderId":             "0",
+        "FolderId":             "0",        // katalog główny
         "AdultContent":         "false",
         "Password":             "",
         "NewFolderSetPassword": "false",
@@ -640,21 +586,76 @@ func (o *Object) Remove(ctx context.Context) error {
 // -------------------- HTTP / login helpers --------------------
 
 func (f *Fs) login(ctx context.Context) error {
+    // 1. Logowanie do Chomikuj
     form := map[string]string{
         "Login":    f.opt.Username,
         "Password": f.opt.Password,
     }
+
     _, err := f.postForm(ctx, "/action/Login/TopBarLogin", form)
     if err != nil {
-        return err
+        return fmt.Errorf("login failed: %w", err)
     }
-    f.username = f.opt.Username
-    token, err := f.fetchToken(ctx)
+
+    // 2. Pobranie prawdziwej nazwy chomika (ChomikName)
+    chomikName, err := f.fetchChomikName(ctx)
     if err != nil {
-        return err
+        return fmt.Errorf("failed to fetch ChomikName: %w", err)
+    }
+    f.username = chomikName
+
+    // 3. Pobranie tokenu dla operacji folderowych
+    token, err := f.fetchFolderToken(ctx)
+    if err != nil {
+        return fmt.Errorf("failed to fetch folder token: %w", err)
     }
     f.token = token
+
     return nil
+}
+
+func (f *Fs) fetchChomikName(ctx context.Context) (string, error) {
+    req, _ := http.NewRequestWithContext(ctx, "GET", baseURL+"/"+url.PathEscape(f.opt.Username), nil)
+    req.Header.Set("User-Agent", defaultUserAgent)
+
+    resp, err := f.client.Do(req)
+    if err != nil {
+        return "", err
+    }
+    defer resp.Body.Close()
+
+    b, _ := io.ReadAll(resp.Body)
+    html := string(b)
+
+    // Przykład:
+    // <title>Pliki użytkownika binotaki - Chomikuj.pl</title>
+    re := regexp.MustCompile(`<title>[^<]*użytkownika\s+([^<\s]+)`)
+    m := re.FindStringSubmatch(html)
+    if len(m) >= 2 {
+        return strings.TrimSpace(m[1]), nil
+    }
+
+    return "", fmt.Errorf("chomik name not found in title")
+}
+
+func (f *Fs) fetchFolderToken(ctx context.Context) (string, error) {
+    req, _ := http.NewRequestWithContext(ctx, "GET", baseURL+"/action/FolderOptions/NewFolder", nil)
+    req.Header.Set("User-Agent", defaultUserAgent)
+
+    resp, err := f.client.Do(req)
+    if err != nil {
+        return "", err
+    }
+    defer resp.Body.Close()
+
+    b, _ := io.ReadAll(resp.Body)
+
+    m := tokenRegex.FindSubmatch(b)
+    if len(m) < 2 {
+        return "", errTokenNotFound
+    }
+
+    return string(m[1]), nil
 }
 
 func (f *Fs) fetchToken(ctx context.Context) (string, error) {
@@ -671,6 +672,24 @@ func (f *Fs) fetchToken(ctx context.Context) (string, error) {
         return "", errTokenNotFound
     }
     return string(m[1]), nil
+}
+
+func (f *Fs) getRootFolderId(ctx context.Context) (int, error) {
+    req, _ := http.NewRequestWithContext(ctx, "GET", baseURL+"/"+url.PathEscape(f.opt.Username), nil)
+    req.Header.Set("User-Agent", defaultUserAgent)
+    resp, err := f.client.Do(req)
+    if err != nil {
+        return 0, err
+    }
+    defer resp.Body.Close()
+    b, _ := io.ReadAll(resp.Body)
+
+    re := regexp.MustCompile(`data-folder-id="(\d+)"`)
+    m := re.FindStringSubmatch(string(b))
+    if len(m) < 2 {
+        return 0, fmt.Errorf("root folder id not found")
+    }
+    return strconv.Atoi(m[1])
 }
 
 func (f *Fs) postForm(ctx context.Context, path string, form map[string]string) ([]byte, error) {
@@ -695,7 +714,7 @@ func (f *Fs) postForm(ctx context.Context, path string, form map[string]string) 
 
     // Debug logs so --dump bodies and -vv show something useful
     fs.Debugf(f, "POST %s -> status %d body len=%d", path, resp.StatusCode, len(b))
-    fs.Debugf(f, "POST %s snippet: %.1000s", path, string(b))
+    fs.Debugf(f, "POST %s snippet: %.100000s", path, string(b))
 
     // Return body even if status is not 200 so caller can inspect it
     if resp.StatusCode != 200 && resp.StatusCode != 302 {
