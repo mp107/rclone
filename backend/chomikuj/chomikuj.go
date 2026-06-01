@@ -164,11 +164,16 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 
 // -------------------- helpery parsujące --------------------
 
-
 func (f *Fs) parseFolderHtml(ctx context.Context, dir string, folderId int, html string) (fs.DirEntries, error) {
 	entries := make(fs.DirEntries, 0, 32)
 
+	// 0. PRE-FILTER: REMOVE RECOMMENDATIONS
+	// This regex removes the entire recommendation container to prevent it from being parsed.
+	reRemoveRecommendations := regexp.MustCompile(`(?s)<div[^>]*class=["'][^"']*recommend_content[^"']*["'][^>]*>.*?</div>`)
+	html = reRemoveRecommendations.ReplaceAllString(html, "")
+
 	// 1. PARSE FOLDERS
+	// Matches things like: <a href="/binotaki/Dokumenty" rel="1" title="Dokumenty">
 	folderRe := regexp.MustCompile(`(?i)<a[^>]+href=["']/[^"']+/([^"']+)["'][^>]+rel=["'](\d+)["'][^>]*title=["']([^"']+)["']`)
 	seenFolders := map[string]bool{}
 
@@ -176,12 +181,12 @@ func (f *Fs) parseFolderHtml(ctx context.Context, dir string, folderId int, html
 		id := strings.TrimSpace(m[2])
 		name := strings.TrimSpace(htmlUnescape(m[3]))
 
+		// Skip root or duplicate folders
 		if id == "" || id == "0" || name == "" || seenFolders[id] {
 			continue
 		}
 		seenFolders[id] = true
-        
-        // Construct the correct remote path for the directory
+		
 		dirRemote := name
 		if dir != "" {
 			dirRemote = dir + "/" + name
@@ -238,7 +243,6 @@ func (f *Fs) parseFolderHtml(ctx context.Context, dir string, folderId int, html
 			}
 		}
 
-        // Construct the correct remote path for the file
 		remote := name
 		if dir != "" {
 			remote = dir + "/" + name
