@@ -9,6 +9,7 @@ import (
     "io"
     "mime/multipart"
     "net/http"
+    "net/http/cookiejar"
     "net/url"
     "os"
     "regexp"
@@ -69,17 +70,29 @@ func init() {
     })
 }
 
+// Dodaj do sekcji import:
+// "net/http/cookiejar"
+
 func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
     opt := Options{}
     if err := configstruct.Set(m, &opt); err != nil {
         return nil, err
     }
 
+    // Inicjalizacja kontenera na ciasteczka sesyjne
+    jar, err := cookiejar.New(nil)
+    if err != nil {
+        return nil, fmt.Errorf("failed to create cookie jar: %w", err)
+    }
+
     f := &Fs{
         name:   name,
         root:   strings.Trim(root, "/"),
         opt:    opt,
-        client: &http.Client{Timeout: 30 * time.Second},
+        client: &http.Client{
+            Timeout: 30 * time.Second,
+            Jar:     jar, // <--- PRZYPISANIE JAR
+        },
     }
 
     f.features = (&fs.Features{
@@ -146,17 +159,16 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
     }
 
     // 3. Pass the HTML to your parser
-    return f.parseFolderHtml(ctx, folderId, html)
+    return f.parseFolderHtml(ctx, dir, folderId, html)
 }
 
 // -------------------- helpery parsujące --------------------
 
 
-func (f *Fs) parseFolderHtml(ctx context.Context, folderId int, html string) (fs.DirEntries, error) {
+func (f *Fs) parseFolderHtml(ctx context.Context, dir string, folderId int, html string) (fs.DirEntries, error) {
 	entries := make(fs.DirEntries, 0, 32)
 
 	// 1. PARSE FOLDERS
-	// Matches things like: <a href="/binotaki/Dokumenty" rel="1" title="Dokumenty">
 	folderRe := regexp.MustCompile(`(?i)<a[^>]+href=["']/[^"']+/([^"']+)["'][^>]+rel=["'](\d+)["'][^>]*title=["']([^"']+)["']`)
 	seenFolders := map[string]bool{}
 
@@ -164,18 +176,23 @@ func (f *Fs) parseFolderHtml(ctx context.Context, folderId int, html string) (fs
 		id := strings.TrimSpace(m[2])
 		name := strings.TrimSpace(htmlUnescape(m[3]))
 
-		// Skip root or duplicate folders
 		if id == "" || id == "0" || name == "" || seenFolders[id] {
 			continue
 		}
 		seenFolders[id] = true
-		d := fs.NewDir(name, time.Time{})
+        
+        // Construct the correct remote path for the directory
+		dirRemote := name
+		if dir != "" {
+			dirRemote = dir + "/" + name
+		}
+
+		d := fs.NewDir(dirRemote, time.Time{})
 		d.SetSize(0)
 		entries = append(entries, d)
 	}
 
 	// 2. PARSE FILES
-	// Split the HTML into chunks by the container class to isolate each file's data
 	blocks := strings.Split(html, "fileItemContainer")
 	seenFiles := map[string]bool{}
 
@@ -183,9 +200,9 @@ func (f *Fs) parseFolderHtml(ctx context.Context, folderId int, html string) (fs
 	nameRe := regexp.MustCompile(`(?i)class=["'][^"']*expanderHeader[^"']*["'][^>]*>([\s\S]*?)</a>`)
 	sizeRe := regexp.MustCompile(`(?i)<li><span>([\d.,]+\s*[A-Za-z]+)</span></li>`)
 	dateRe := regexp.MustCompile(`(?i)<span class=["']date["']>([^<]+)</span>`)
-	stripTagsRe := regexp.MustCompile(`<[^>]+>`) // To remove <span class="bold"> inside filenames
+	stripTagsRe := regexp.MustCompile(`<[^>]+>`)
 
-	for _, block := range blocks[1:] { // skip the first chunk before the first file
+	for _, block := range blocks[1:] {
 		idMatch := idRe.FindStringSubmatch(block)
 		if len(idMatch) < 2 {
 			continue
@@ -199,7 +216,6 @@ func (f *Fs) parseFolderHtml(ctx context.Context, folderId int, html string) (fs
 
 		name := ""
 		if nameMatch := nameRe.FindStringSubmatch(block); len(nameMatch) >= 2 {
-			// Strip inner HTML tags like <span class="bold">
 			cleanName := stripTagsRe.ReplaceAllString(nameMatch[1], "")
 			name = strings.TrimSpace(htmlUnescape(cleanName))
 		}
@@ -222,7 +238,12 @@ func (f *Fs) parseFolderHtml(ctx context.Context, folderId int, html string) (fs
 			}
 		}
 
-		remote := fmt.Sprintf("%d/%s", folderId, id)
+        // Construct the correct remote path for the file
+		remote := name
+		if dir != "" {
+			remote = dir + "/" + name
+		}
+
 		obj := &Object{
 			fsys:     f,
 			remote:   remote,
@@ -586,32 +607,57 @@ func (o *Object) Remove(ctx context.Context) error {
 // -------------------- HTTP / login helpers --------------------
 
 func (f *Fs) login(ctx context.Context) error {
-    // 1. Logowanie do Chomikuj
-    form := map[string]string{
-        "Login":    f.opt.Username,
-        "Password": f.opt.Password,
-    }
+	// 1. GET the homepage to grab the initial token and establish a session cookie
+	req, err := http.NewRequestWithContext(ctx, "GET", baseURL+"/", nil)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("User-Agent", defaultUserAgent)
 
-    _, err := f.postForm(ctx, "/action/Login/TopBarLogin", form)
-    if err != nil {
-        return fmt.Errorf("login failed: %w", err)
-    }
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to fetch homepage: %w", err)
+	}
+	defer resp.Body.Close()
+	
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("failed to read homepage: %w", err)
+	}
 
-    // 2. Pobranie prawdziwej nazwy chomika (ChomikName)
-    chomikName, err := f.fetchChomikName(ctx)
-    if err != nil {
-        return fmt.Errorf("failed to fetch ChomikName: %w", err)
-    }
-    f.username = chomikName
+	m := tokenRegex.FindSubmatch(b)
+	if len(m) < 2 {
+		return fmt.Errorf("initial request token not found on homepage")
+	}
+	initialToken := string(m[1])
 
-    // 3. Pobranie tokenu dla operacji folderowych
-    token, err := f.fetchFolderToken(ctx)
-    if err != nil {
-        return fmt.Errorf("failed to fetch folder token: %w", err)
-    }
-    f.token = token
+	// 2. Log in to Chomikuj with the token included
+	form := map[string]string{
+		"Login":                      f.opt.Username,
+		"Password":                   f.opt.Password,
+		"__RequestVerificationToken": initialToken,
+	}
 
-    return nil
+	_, err = f.postForm(ctx, "/action/Login/TopBarLogin", form)
+	if err != nil {
+		return fmt.Errorf("login POST failed: %w", err)
+	}
+
+	// 3. Fetch the real ChomikName
+	chomikName, err := f.fetchChomikName(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to fetch ChomikName: %w", err)
+	}
+	f.username = chomikName
+
+	// 4. Fetch the token for folder operations
+	token, err := f.fetchFolderToken(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to fetch folder token: %w", err)
+	}
+	f.token = token
+
+	return nil
 }
 
 func (f *Fs) fetchChomikName(ctx context.Context) (string, error) {
