@@ -120,13 +120,28 @@ func (f *Fs) Features() *fs.Features { return f.features }
 // -------------------- listing --------------------
 
 // List: dir = "" → root użytkownika, dir = "<folderId>" → podfolder
+// List: dir = "" → f.root context, dir = "<subfolder>" → nested relative paths
 func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
     dir = strings.Trim(dir, "/")
     folderId := 0
     
-    folderPath := "/" + url.PathEscape(f.opt.Username)
+    // 1. Merge the structural backend root with rclone's targeted subdirectory execution context
+    fullPath := strings.Trim(f.root, "/")
     if dir != "" {
-        folderPath += "/" + url.PathEscape(dir)
+        if fullPath != "" {
+            fullPath += "/" + dir
+        } else {
+            fullPath = dir
+        }
+    }
+
+    // 2. Build the URL systematically by escaping path segments individually 
+    // to preserve structural directory slashes
+    folderPath := "/" + url.PathEscape(f.opt.Username)
+    if fullPath != "" {
+        for _, segment := range strings.Split(fullPath, "/") {
+            folderPath += "/" + url.PathEscape(segment)
+        }
     }
 
     req, err := http.NewRequestWithContext(ctx, "GET", baseURL+folderPath, nil)
