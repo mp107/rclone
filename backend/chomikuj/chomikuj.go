@@ -611,7 +611,6 @@ func (o *Object) MimeType(ctx context.Context) string {
 // Open – pobieranie pliku z Chomikuj
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
 	// Strategy 1: Direct File Gateway Shortcut (GET /File.aspx?id=...)
-	// This is the cleanest download route; it bypasses anti-forgery tokens and streams directly.
 	gatewayURL := fmt.Sprintf("%s/File.aspx?id=%d", baseURL, o.fileId)
 	
 	reqGateway, err := http.NewRequestWithContext(ctx, "GET", gatewayURL, nil)
@@ -622,11 +621,11 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 		respGateway, err := o.fsys.client.Do(reqGateway)
 		if err == nil {
 			if respGateway.StatusCode == 200 || respGateway.StatusCode == 206 {
-				// Validation: Ensure we have the binary asset payload stream and not an HTML error screen
 				contentType := respGateway.Header.Get("Content-Type")
 				if !strings.Contains(strings.ToLower(contentType), "text/html") {
 					fs.Debugf(o, "Successfully intercepted binary stream via direct file gateway shortcut")
-					return respGateway.Body, nil
+					// Wrap stream in a counter to correct the imprecise listing size dynamically
+					return &downloadCounter{ReadCloser: respGateway.Body, obj: o}, nil
 				}
 			}
 			respGateway.Body.Close()
@@ -653,7 +652,6 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 		if err == nil {
 			if respAjax.StatusCode == 200 {
 				body, err := io.ReadAll(respAjax.Body)
-				respAjax.Close = true
 				respAjax.Body.Close()
 				
 				if err == nil {
@@ -671,7 +669,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 								respGet, err := o.fsys.client.Do(reqGet)
 								if err == nil && (respGet.StatusCode == 200 || respGet.StatusCode == 206) {
 									fs.Debugf(o, "Successfully opened download stream via AJAX mirror resolution mapping")
-									return respGet.Body, nil
+									return &downloadCounter{ReadCloser: respGet.Body, obj: o}, nil
 								}
 								if err == nil {
 									respGet.Body.Close()
@@ -687,6 +685,23 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 	}
 
 	return nil, fmt.Errorf("failed to open source object: all direct gateway and secondary fallback download pipelines were exhausted")
+}
+
+// downloadCounter intercepts the live read stream and updates the object's 
+// size metadata with the exact true byte size immediately upon reaching EOF.
+type downloadCounter struct {
+	io.ReadCloser
+	obj       *Object
+	bytesRead int64
+}
+
+func (dc *downloadCounter) Read(p []byte) (int, error) {
+	n, err := dc.ReadCloser.Read(p)
+	dc.bytesRead += int64(n)
+	if err == io.EOF {
+		dc.obj.size = dc.bytesRead
+	}
+	return n, err
 }
 
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
