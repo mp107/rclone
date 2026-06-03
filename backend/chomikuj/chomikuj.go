@@ -605,18 +605,109 @@ func (f *Fs) Mkdir(ctx context.Context, dir string) error {
 }
 
 func (f *Fs) Rmdir(ctx context.Context, dir string) error {
-    id := 0
-    if idv, err := strconv.Atoi(strings.Trim(dir, "/")); err == nil {
-        id = idv
-    }
-    if id == 0 {
-        return fs.ErrorDirNotFound
-    }
-    _, err := f.postFormWithToken(ctx, "/action/FolderOptions/DeleteFolderAction", map[string]string{
-        "ChomikName": f.opt.Username,
-        "FolderId":   strconv.Itoa(id),
-    })
-    return err
+	// Combine backend root context and sub-path to track down absolute position
+	fullPath := strings.Trim(f.root, "/")
+	dir = strings.Trim(dir, "/")
+	if dir != "" {
+		if fullPath != "" {
+			fullPath += "/" + dir
+		} else {
+			fullPath = dir
+		}
+	}
+
+	if fullPath == "" {
+		return fmt.Errorf("cannot remove absolute root account level")
+	}
+
+	// Resolve target directory layout path to its internal numeric ID
+	folderId, err := f.resolveFolderId(ctx, fullPath)
+	if err != nil {
+		return fs.ErrorDirNotFound
+	}
+
+	// Dispatch the form authenticated deletion instruction payload
+	respBody, err := f.postFormWithToken(ctx, "/action/FolderOptions/DeleteFolderAction", map[string]string{
+		"ChomikName": f.opt.Username,
+		"FolderId":   strconv.Itoa(folderId),
+	})
+	if err != nil {
+		return err
+	}
+
+	bodyStr := string(respBody)
+	if strings.Contains(strings.ToLower(bodyStr), "not found") || strings.Contains(strings.ToLower(bodyStr), "nie znaleziono") {
+		return fs.ErrorDirNotFound
+	}
+
+	fs.Debugf(f, "Successfully deleted folder %s (ID: %d)", fullPath, folderId)
+	return nil
+}
+
+// resolveFolderId traverses an absolute folder path segment by segment 
+// and returns its contextual numerical FolderId by parsing the parent layouts.
+func (f *Fs) resolveFolderId(ctx context.Context, fullPath string) (int, error) {
+	fullPath = strings.Trim(fullPath, "/")
+	if fullPath == "" {
+		return 0, nil // Root folder is always 0
+	}
+
+	parts := strings.Split(fullPath, "/")
+	currentId := 0
+
+	for i, segment := range parts {
+		parentPath := ""
+		if i > 0 {
+			parentPath = strings.Join(parts[:i], "/")
+		}
+
+		// Construct the path to request the parent layout context
+		folderPath := "/" + url.PathEscape(f.opt.Username)
+		if parentPath != "" {
+			folderPath += "/" + url.PathEscape(parentPath)
+		}
+
+		req, err := http.NewRequestWithContext(ctx, "GET", baseURL+folderPath, nil)
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("User-Agent", defaultUserAgent)
+
+		resp, err := f.client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		html := string(b)
+		escapedSegment := regexp.QuoteMeta(segment)
+
+		// Regular expressions to match the segment token's ID attribute mapping
+		// Matches things like: <a href="/binotaki/test1" rel="4" title="test1">
+		reHref := regexp.MustCompile(`(?i)<a\s+href="[^"]*/` + escapedSegment + `"\s+rel="(\d+)"`)
+		match := reHref.FindStringSubmatch(html)
+		if len(match) < 2 {
+			reTitle := regexp.MustCompile(`(?i)rel="(\d+)"\s+title="` + escapedSegment + `"`)
+			match = reTitle.FindStringSubmatch(html)
+			if len(match) < 2 {
+				reTitleRev := regexp.MustCompile(`(?i)title="` + escapedSegment + `"\s+rel="(\d+)"`)
+				match = reTitleRev.FindStringSubmatch(html)
+			}
+		}
+
+		if len(match) < 2 {
+			return 0, fs.ErrorDirNotFound
+		}
+
+		id, err := strconv.Atoi(match[1])
+		if err != nil {
+			return 0, err
+		}
+		currentId = id
+	}
+
+	return currentId, nil
 }
 
 // -------------------- Object --------------------
