@@ -546,15 +546,62 @@ func (f *Fs) Remove(ctx context.Context, remote string) error {
 }
 
 func (f *Fs) Mkdir(ctx context.Context, dir string) error {
-    _, err := f.postFormWithToken(ctx, "/action/FolderOptions/NewFolderAction", map[string]string{
-        "ChomikName":           f.username, // już poprawne, z fetchChomikName
-        "FolderName":           dir,
-        "FolderId":             "0",        // katalog główny
-        "AdultContent":         "false",
-        "Password":             "",
-        "NewFolderSetPassword": "false",
-    })
-    return err
+	// 1. Combine backend root and the relative dir parameter
+	fullPath := strings.Trim(f.root, "/")
+	dir = strings.Trim(dir, "/")
+	if dir != "" {
+		if fullPath != "" {
+			fullPath += "/" + dir
+		} else {
+			fullPath = dir
+		}
+	}
+
+	// If the resulting target name is empty, we are at the root account level which always exists
+	if fullPath == "" {
+		return nil
+	}
+
+	// If there are nested paths (e.g. "Documents/Photos"), extract the terminal folder name.
+	// Chomikuj handles creation on a flat parent-child model.
+	folderName := fullPath
+	if strings.Contains(folderName, "/") {
+		parts := strings.Split(folderName, "/")
+		folderName = parts[len(parts)-1]
+	}
+
+	// 2. Submit the creation request to the remote endpoint
+	respBody, err := f.postFormWithToken(ctx, "/action/FolderOptions/NewFolderAction", map[string]string{
+		"ChomikName":           f.opt.Username, 
+		"FolderName":           folderName,
+		"FolderId":             "0", // Root context relative identifier tier
+		"AdultContent":         "false",
+		"Password":             "",
+		"NewFolderSetPassword": "false",
+	})
+	if err != nil {
+		return err
+	}
+
+	// 3. Inspect the JSON envelope structure to catch UI form validations
+	var serverResponse struct {
+		Type       string `json:"Type"`
+		Content    string `json:"Content"`
+		IsSuccess  bool   `json:"IsSuccess"`
+	}
+	
+	if err := json.Unmarshal(respBody, &serverResponse); err == nil {
+		// Check if the server injected validation text back into the UI modal content
+		if strings.Contains(serverResponse.Content, "errorText") {
+			// Extract a readable error message snippet from the HTML block if possible
+			if strings.Contains(serverResponse.Content, "Nie można zmienić nazwy") {
+				return fmt.Errorf("folder creation rejected: invalid or duplicate folder name target")
+			}
+			return fmt.Errorf("folder creation failed validation on server check matching layout panel")
+		}
+	}
+
+	return nil
 }
 
 func (f *Fs) Rmdir(ctx context.Context, dir string) error {
