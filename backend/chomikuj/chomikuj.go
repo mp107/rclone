@@ -167,16 +167,16 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 func (f *Fs) parseFolderHtml(ctx context.Context, dir string, folderId int, html string) (fs.DirEntries, error) {
 	entries := make(fs.DirEntries, 0, 32)
 
-    // 0. PRE-FILTER: REMOVE RECOMMENDATIONS + other noise
-    reRemoveRecommendations := regexp.MustCompile(`(?s)<div[^>]*class=["'][^"']*recommend_(?:panel|content|text)[^"']*["'][^>]*>.*?</div>\s*</div>`)
-    html = reRemoveRecommendations.ReplaceAllString(html, "")
+	// 0. PRE-FILTER: REMOVE RECOMMENDATIONS + other noise
+	reRemoveRecommendations := regexp.MustCompile(`(?s)<div[^>]*class=["'][^"']*recommend_(?:panel|content|text)[^"']*["'][^>]*>.*?</div>\s*</div>`)
+	html = reRemoveRecommendations.ReplaceAllString(html, "")
 
-    // Also remove the cookies/terms overlay if it appears
-    html = regexp.MustCompile(`(?s)<div id="acceptChomikujTerms[^>]*>.*?</div>`).ReplaceAllString(html, "")
+	// Also remove the cookies/terms overlay if it appears
+	html = regexp.MustCompile(`(?s)<div id="acceptChomikujTerms[^>]*>.*?</div>`).ReplaceAllString(html, "")
 
 	// 1. PARSE FOLDERS
 	// Matches things like: <a href="/binotaki/Dokumenty" rel="1" title="Dokumenty">
-    folderRe := regexp.MustCompile(`(?i)<a href="/[^"']+/([^"']+)" rel="(\d+)" title="([^"]+)"`)
+	folderRe := regexp.MustCompile(`(?i)<a href="/[^"']+/([^"']+)" rel="(\d+)" title="([^"]+)"`)
 	seenFolders := map[string]bool{}
 
 	for _, m := range folderRe.FindAllStringSubmatch(html, -1) {
@@ -210,6 +210,11 @@ func (f *Fs) parseFolderHtml(ctx context.Context, dir string, folderId int, html
 	stripTagsRe := regexp.MustCompile(`<[^>]+>`)
 
 	for _, block := range blocks[1:] {
+		// Skip server-side recommended files completely
+		if strings.Contains(block, "rel=recommended") {
+			continue
+		}
+
 		idMatch := idRe.FindStringSubmatch(block)
 		if len(idMatch) < 2 {
 			continue
