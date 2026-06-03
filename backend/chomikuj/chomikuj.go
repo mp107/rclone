@@ -121,18 +121,14 @@ func (f *Fs) Features() *fs.Features { return f.features }
 
 // List: dir = "" → root użytkownika, dir = "<folderId>" → podfolder
 func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
-    // Normalize dir -> folderId and path
     dir = strings.Trim(dir, "/")
-    folderId := 0 // You still need a real path-to-ID resolver here later!
+    folderId := 0
     
-    // 1. Construct the actual URL for the folder
-    // For root, it's just /username. For subfolders, it's /username/FolderName
     folderPath := "/" + url.PathEscape(f.opt.Username)
     if dir != "" {
         folderPath += "/" + url.PathEscape(dir)
     }
 
-    // 2. GET the actual folder HTML page
     req, err := http.NewRequestWithContext(ctx, "GET", baseURL+folderPath, nil)
     if err != nil {
         return nil, err
@@ -152,13 +148,16 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
     
     html := string(respBody)
 
-    // Quick checks for server-side "not found"
+    // Capture the contextual page verification token for download actions
+    if tokenMatch := tokenRegex.FindSubmatch(respBody); len(tokenMatch) >= 2 {
+        f.token = string(tokenMatch[1])
+    }
+
     lower := strings.ToLower(html)
     if strings.Contains(lower, "folder not found") || strings.Contains(lower, "nie znaleziono") {
         return nil, fs.ErrorDirNotFound
     }
 
-    // 3. Pass the HTML to your parser
     return f.parseFolderHtml(ctx, dir, folderId, html)
 }
 
@@ -174,12 +173,22 @@ func (f *Fs) parseFolderHtml(ctx context.Context, dir string, folderId int, html
 	// Also remove the cookies/terms overlay if it appears
 	html = regexp.MustCompile(`(?s)<div id="acceptChomikujTerms[^>]*>.*?</div>`).ReplaceAllString(html, "")
 
-	// 1. PARSE FOLDERS
-	// Matches things like: <a href="/binotaki/Dokumenty" rel="1" title="Dokumenty">
+    // 1. PARSE FOLDERS
+	// Isolate the actual folders list section to prevent parsing the global sidebar tree navigation
+	foldersListHtml := html
+	if start := strings.Index(html, `id="foldersList"`); start != -1 {
+		foldersListHtml = html[start:]
+		if end := strings.Index(foldersListHtml, `</table>`); end != -1 {
+			foldersListHtml = foldersListHtml[:end]
+		}
+	} else {
+		foldersListHtml = ""
+	}
+
 	folderRe := regexp.MustCompile(`(?i)<a href="/[^"']+/([^"']+)" rel="(\d+)" title="([^"]+)"`)
 	seenFolders := map[string]bool{}
 
-	for _, m := range folderRe.FindAllStringSubmatch(html, -1) {
+	for _, m := range folderRe.FindAllStringSubmatch(foldersListHtml, -1) {
 		id := strings.TrimSpace(m[2])
 		name := strings.TrimSpace(htmlUnescape(m[3]))
 
@@ -364,20 +373,38 @@ func mustAtoi(s string) int {
 
 // -------------------- NewObject --------------------
 
+// -------------------- NewObject --------------------
+
 func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
-    parts := strings.Split(strings.Trim(remote, "/"), "/")
-    if len(parts) == 0 {
+    remote = strings.Trim(remote, "/")
+    if remote == "" {
         return nil, fs.ErrorObjectNotFound
     }
-    fileId, err := strconv.Atoi(parts[len(parts)-1])
-    if err != nil || fileId == 0 {
-        return nil, fs.ErrorObjectNotFound
+
+    // Split target into parent directory and target filename
+    parts := strings.Split(remote, "/")
+    dir := ""
+    filename := remote
+    if len(parts) > 1 {
+        dir = strings.Join(parts[:len(parts)-1], "/")
+        filename = parts[len(parts)-1]
     }
-    return &Object{
-        fsys:   f,
-        remote: remote,
-        fileId: fileId,
-    }, nil
+
+    // Look up parent directory layout to harvest the true ID/metadata
+    entries, err := f.List(ctx, dir)
+    if err != nil {
+        return nil, err
+    }
+
+    for _, entry := range entries {
+        if obj, ok := entry.(*Object); ok {
+            if obj.fileName == filename {
+                return obj, nil
+            }
+        }
+    }
+
+    return nil, fs.ErrorObjectNotFound
 }
 
 // -------------------- Put (upload) --------------------
@@ -583,24 +610,83 @@ func (o *Object) MimeType(ctx context.Context) string {
 
 // Open – pobieranie pliku z Chomikuj
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
-    downloadURL := fmt.Sprintf("%s/action/FileDetails/Download?fileId=%d", baseURL, o.fileId)
+	// Strategy 1: Direct File Gateway Shortcut (GET /File.aspx?id=...)
+	// This is the cleanest download route; it bypasses anti-forgery tokens and streams directly.
+	gatewayURL := fmt.Sprintf("%s/File.aspx?id=%d", baseURL, o.fileId)
+	
+	reqGateway, err := http.NewRequestWithContext(ctx, "GET", gatewayURL, nil)
+	if err == nil {
+		reqGateway.Header.Set("User-Agent", defaultUserAgent)
+		reqGateway.Header.Set("Referer", baseURL+"/"+url.PathEscape(o.fsys.opt.Username))
+		
+		respGateway, err := o.fsys.client.Do(reqGateway)
+		if err == nil {
+			if respGateway.StatusCode == 200 || respGateway.StatusCode == 206 {
+				// Validation: Ensure we have the binary asset payload stream and not an HTML error screen
+				contentType := respGateway.Header.Get("Content-Type")
+				if !strings.Contains(strings.ToLower(contentType), "text/html") {
+					fs.Debugf(o, "Successfully intercepted binary stream via direct file gateway shortcut")
+					return respGateway.Body, nil
+				}
+			}
+			respGateway.Body.Close()
+		}
+	}
 
-    req, err := http.NewRequestWithContext(ctx, "GET", downloadURL, nil)
-    if err != nil {
-        return nil, err
-    }
-    req.Header.Set("User-Agent", defaultUserAgent)
+	// Strategy 2: Formal AJAX Request Pipeline (POST /action/FileDetails/Download)
+	ajaxURL := baseURL + "/action/FileDetails/Download"
+	vals := url.Values{}
+	vals.Set("FileId", strconv.Itoa(o.fileId))
+	vals.Set("fileId", strconv.Itoa(o.fileId))
+	if o.fsys.token != "" {
+		vals.Set("__RequestVerificationToken", o.fsys.token)
+	}
 
-    resp, err := o.fsys.client.Do(req)
-    if err != nil {
-        return nil, err
-    }
-    if resp.StatusCode != 200 {
-        body, _ := io.ReadAll(resp.Body)
-        resp.Body.Close()
-        return nil, fmt.Errorf("download failed: %s", strings.TrimSpace(string(body)))
-    }
-    return resp.Body, nil
+	reqAjax, err := http.NewRequestWithContext(ctx, "POST", ajaxURL, strings.NewReader(vals.Encode()))
+	if err == nil {
+		reqAjax.Header.Set("Content-Type", formContentType)
+		reqAjax.Header.Set("User-Agent", defaultUserAgent)
+		reqAjax.Header.Set("X-Requested-With", "XMLHttpRequest")
+		reqAjax.Header.Set("Referer", baseURL+"/"+url.PathEscape(o.fsys.opt.Username))
+
+		respAjax, err := o.fsys.client.Do(reqAjax)
+		if err == nil {
+			if respAjax.StatusCode == 200 {
+				body, err := io.ReadAll(respAjax.Body)
+				respAjax.Close = true
+				respAjax.Body.Close()
+				
+				if err == nil {
+					var dynamicResult map[string]interface{}
+					if json.Unmarshal(body, &dynamicResult) == nil {
+						var directURL string
+						if u, ok := dynamicResult["Url"].(string); ok { directURL = u }
+						if u, ok := dynamicResult["DownloadUrl"].(string); ok { directURL = u }
+						if u, ok := dynamicResult["RedirectUrl"].(string); ok { directURL = u }
+
+						if directURL != "" {
+							reqGet, err := http.NewRequestWithContext(ctx, "GET", directURL, nil)
+							if err == nil {
+								reqGet.Header.Set("User-Agent", defaultUserAgent)
+								respGet, err := o.fsys.client.Do(reqGet)
+								if err == nil && (respGet.StatusCode == 200 || respGet.StatusCode == 206) {
+									fs.Debugf(o, "Successfully opened download stream via AJAX mirror resolution mapping")
+									return respGet.Body, nil
+								}
+								if err == nil {
+									respGet.Body.Close()
+								}
+							}
+						}
+					}
+				}
+			} else {
+				respAjax.Body.Close()
+			}
+		}
+	}
+
+	return nil, fmt.Errorf("failed to open source object: all direct gateway and secondary fallback download pipelines were exhausted")
 }
 
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
