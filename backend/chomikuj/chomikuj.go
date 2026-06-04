@@ -118,7 +118,6 @@ func (f *Fs) Hashes() hash.Set { return hash.Set(0) }
 func (f *Fs) Features() *fs.Features { return f.features }
 
 // -------------------- listing --------------------
-
 // List: dir = "" → root użytkownika, dir = "<folderId>" → podfolder
 // List: dir = "" → f.root context, dir = "<subfolder>" → nested relative paths
 func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
@@ -163,13 +162,17 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
     
     html := string(respBody)
 
+    // Added debug logging to display visibility for directory checking requests
+    fs.Debugf(f, "GET %s -> status %d body len=%d", folderPath, resp.StatusCode, len(respBody))
+
     // Capture the contextual page verification token for download actions
     if tokenMatch := tokenRegex.FindSubmatch(respBody); len(tokenMatch) >= 2 {
         f.token = string(tokenMatch[1])
     }
 
     lower := strings.ToLower(html)
-    if strings.Contains(lower, "folder not found") || strings.Contains(lower, "nie znaleziono") {
+    // FIX: Match exact error phrases and explicit 404 states rather than generic terms
+    if strings.Contains(lower, "folder nie istnieje") || strings.Contains(lower, "strona nie istnieje") || resp.StatusCode == 404 {
         return nil, fs.ErrorDirNotFound
     }
 
@@ -387,9 +390,6 @@ func mustAtoi(s string) int {
 }
 
 // -------------------- NewObject --------------------
-
-// -------------------- NewObject --------------------
-
 func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
     remote = strings.Trim(remote, "/")
     if remote == "" {
@@ -408,6 +408,12 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
     // Look up parent directory layout to harvest the true ID/metadata
     entries, err := f.List(ctx, dir)
     if err != nil {
+        // FIX: If the parent directory is completely missing, the target object 
+        // within it is implicitly not found. Returning ErrorObjectNotFound allows 
+        // rclone to gracefully proceed with creation/upload workflows.
+        if errors.Is(err, fs.ErrorDirNotFound) {
+            return nil, fs.ErrorObjectNotFound
+        }
         return nil, err
     }
 
@@ -423,81 +429,103 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 }
 
 // -------------------- Put (upload) --------------------
-
 func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
-    folderId := 0
-    if f.root != "" {
-        if id, err := strconv.Atoi(strings.Trim(f.root, "/")); err == nil {
-            folderId = id
-        }
-    }
-    if folderId == 0 {
-        return nil, fs.ErrorNotImplemented
-    }
+	fullPath := strings.Trim(f.root, "/")
+	remotePath := src.Remote()
 
-    respBody, err := f.postForm(ctx, "/action/Upload/GetUrl", map[string]string{
-        "accountname": f.opt.Username,
-        "folderid":    strconv.Itoa(folderId),
-    })
-    if err != nil {
-        return nil, err
-    }
-    var j struct {
-        Url string `json:"Url"`
-    }
-    if err := json.Unmarshal(respBody, &j); err != nil || j.Url == "" {
-        return nil, errRequestFailed
-    }
+	// Extract the plain terminal filename cleanly
+	elements := strings.Split(remotePath, "/")
+	fileName := elements[len(elements)-1]
 
-    tmpFile, err := os.CreateTemp("", "rclone-chomikuj-*")
-    if err != nil {
-        return nil, err
-    }
-    defer os.Remove(tmpFile.Name())
-    if _, err := io.Copy(tmpFile, in); err != nil {
-        tmpFile.Close()
-        return nil, err
-    }
-    if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
-        tmpFile.Close()
-        return nil, err
-    }
-    tmpFile.Close()
+	// 1. Handle rclone's copy structural layout quirk.
+	// If f.root contains or matches the targeted filename, strip it to resolve the true parent directory.
+	if fullPath == remotePath {
+		fullPath = ""
+	} else if strings.HasSuffix(fullPath, "/"+remotePath) {
+		fullPath = strings.TrimSuffix(fullPath, "/"+remotePath)
+	} else {
+		// Fallback to standard layout handling if remotePath contains relative directory paths
+		if len(elements) > 1 {
+			remoteDir := strings.Join(elements[:len(elements)-1], "/")
+			if fullPath != "" {
+				fullPath += "/" + remoteDir
+			} else {
+				fullPath = remoteDir
+			}
+		}
+	}
 
-    fakeSrc := &localObjectInfo{
-        remote: src.Remote(),
-        path:   tmpFile.Name(),
-        size:   src.Size(),
-        mod:    src.ModTime(ctx),
-    }
+	// Resolve the verified parent directory path string down to its absolute numerical ID mapping
+	folderId, err := f.resolveFolderId(ctx, fullPath)
+	if err != nil {
+		return nil, fs.ErrorDirNotFound
+	}
 
-    uploadResp, err := f.multipartUpload(ctx, j.Url, "files", fakeSrc)
-    if err != nil {
-        return nil, err
-    }
+	// 2. Request backend upload mirror target URL using authenticated token wrapper
+	respBody, err := f.postFormWithToken(ctx, "/action/Upload/GetUrl", map[string]string{
+		"accountname": f.opt.Username,
+		"folderid":    strconv.Itoa(folderId),
+	})
+	if err != nil {
+		return nil, err
+	}
 
-    var ur map[string]interface{}
-    if err := json.Unmarshal(uploadResp, &ur); err == nil {
-        if v, ok := ur["FileId"]; ok {
-            if idf, ok := v.(float64); ok {
-                fileId := int(idf)
-                obj := &Object{
-                    fsys:   f,
-                    remote: fmt.Sprintf("%d/%d", folderId, fileId),
-                    fileId: fileId,
-                    size:   src.Size(),
-                }
-                return obj, nil
-            }
-        }
+	var j struct {
+		Url string `json:"Url"`
     }
+	if err := json.Unmarshal(respBody, &j); err != nil || j.Url == "" {
+		return nil, errRequestFailed
+	}
 
-    obj := &Object{
-        fsys:   f,
-        remote: fmt.Sprintf("%d/%s", folderId, src.Remote()),
-        size:   src.Size(),
-    }
-    return obj, nil
+	// 3. Buffer stream into local temp disk to safely compute multipart size envelopes
+	tmpFile, err := os.CreateTemp("", "rclone-chomikuj-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(tmpFile.Name())
+	if _, err := io.Copy(tmpFile, in); err != nil {
+		tmpFile.Close()
+		return nil, err
+	}
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		tmpFile.Close()
+		return nil, err
+	}
+	tmpFile.Close()
+
+	fakeSrc := &localObjectInfo{
+		remote: fileName, // Use plain terminal filename to match browser multi-part field expectations
+		path:   tmpFile.Name(),
+		size:   src.Size(),
+		mod:    src.ModTime(ctx),
+	}
+
+	// 4. Dispatch multi-part upload binary target payload with accurate array name wrapping
+	uploadResp, err := f.multipartUpload(ctx, j.Url, "files[]", fakeSrc)
+	if err != nil {
+		return nil, err
+	}
+
+	// 5. Parse contextual inner file ID arrays returned by server
+	var uploadResponse struct {
+		Files []struct {
+			FileId int64 `json:"fileId"`
+		} `json:"files"`
+	}
+
+	if err := json.Unmarshal(uploadResp, &uploadResponse); err == nil && len(uploadResponse.Files) > 0 {
+		obj := &Object{
+			fsys:     f,
+			remote:   src.Remote(),
+			fileId:   int(uploadResponse.Files[0].FileId),
+			size:     src.Size(),
+			modTime:  src.ModTime(ctx),
+			fileName: fileName,
+		}
+		return obj, nil
+	}
+
+	return nil, fmt.Errorf("upload completed but backend failed to parse structural envelope verification payload")
 }
 
 // -------------------- Remove / Mkdir / Rmdir --------------------
