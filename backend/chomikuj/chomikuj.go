@@ -180,7 +180,6 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 }
 
 // -------------------- helpery parsujące --------------------
-
 func (f *Fs) parseFolderHtml(ctx context.Context, dir string, folderId int, html string) (fs.DirEntries, error) {
 	entries := make(fs.DirEntries, 0, 32)
 
@@ -191,7 +190,7 @@ func (f *Fs) parseFolderHtml(ctx context.Context, dir string, folderId int, html
 	// Also remove the cookies/terms overlay if it appears
 	html = regexp.MustCompile(`(?s)<div id="acceptChomikujTerms[^>]*>.*?</div>`).ReplaceAllString(html, "")
 
-    // 1. PARSE FOLDERS
+	// 1. PARSE FOLDERS
 	// Isolate the actual folders list section to prevent parsing the global sidebar tree navigation
 	foldersListHtml := html
 	if start := strings.Index(html, `id="foldersList"`); start != -1 {
@@ -231,7 +230,8 @@ func (f *Fs) parseFolderHtml(ctx context.Context, dir string, folderId int, html
 	seenFiles := map[string]bool{}
 
 	idRe := regexp.MustCompile(`(?i)fileIdContainer["'\s]*rel=["'](\d+)["']`)
-	nameRe := regexp.MustCompile(`(?i)class=["'][^"']*expanderHeader[^"']*["'][^>]*>([\s\S]*?)</a>`)
+	// FIX: Match files of any extension layout by targeting the generic 'filename' class wrapper block
+	nameRe := regexp.MustCompile(`(?i)class=["'][^"']*filename[^"']*["'][^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)</a>`)
 	sizeRe := regexp.MustCompile(`(?i)<li><span>([\d.,]+\s*[A-Za-z]+)</span></li>`)
 	dateRe := regexp.MustCompile(`(?i)<span class=["']date["']>([^<]+)</span>`)
 	stripTagsRe := regexp.MustCompile(`<[^>]+>`)
@@ -529,63 +529,82 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 }
 
 // -------------------- Remove / Mkdir / Rmdir --------------------
-
 func (f *Fs) Remove(ctx context.Context, remote string) error {
-    parts := strings.Split(strings.Trim(remote, "/"), "/")
-    if len(parts) == 0 {
-        return fs.ErrorObjectNotFound
-    }
-    fileIdStr := parts[len(parts)-1]
-    fileId, err := strconv.Atoi(fileIdStr)
-    if err != nil || fileId == 0 {
-        return fs.ErrorObjectNotFound
-    }
+	remote = strings.Trim(remote, "/")
+	if remote == "" {
+		return fs.ErrorObjectNotFound
+	}
 
-    if f.token == "" {
-        if t, err := f.fetchToken(ctx); err == nil {
-            f.token = t
-        } else {
-            return err
-        }
-    }
+	parts := strings.Split(remote, "/")
+	dir := ""
+	if len(parts) > 1 {
+		dir = strings.Join(parts[:len(parts)-1], "/")
+	}
 
-    respBody, err := f.postFormWithToken(ctx, "/action/FileOptions/DeleteFileAction", map[string]string{
-        "ChomikName": f.opt.Username,
-        "FileId":     strconv.Itoa(fileId),
-    })
-    if err != nil {
-        return err
-    }
+	// 1. Resolve the object dynamically to extract its backend fileId mapping
+	obj, err := f.NewObject(ctx, remote)
+	if err != nil {
+		return err
+	}
+	chomikObj, ok := obj.(*Object)
+	if !ok {
+		return fs.ErrorObjectNotFound
+	}
+	fileId := chomikObj.fileId
 
-    var jr map[string]interface{}
-    if err := json.Unmarshal(respBody, &jr); err == nil {
-        if v, ok := jr["Success"]; ok {
-            if b, ok := v.(bool); ok && b {
-                return nil
-            }
-        }
-        if v, ok := jr["success"]; ok {
-            if b, ok := v.(bool); ok && b {
-                return nil
-            }
-        }
-        if v, ok := jr["Result"]; ok {
-            if s, ok := v.(string); ok && strings.EqualFold(s, "ok") {
-                return nil
-            }
-        }
-    }
+	// 2. Resolve the absolute layout directory path down to its structural numeric ID
+	fullPath := strings.Trim(f.root, "/")
+	if dir != "" {
+		if fullPath != "" {
+			fullPath += "/" + dir
+		} else {
+			fullPath = dir
+		}
+	}
+	folderId, err := f.resolveFolderId(ctx, fullPath)
+	if err != nil {
+		return fs.ErrorDirNotFound
+	}
 
-    bodyStr := strings.TrimSpace(string(respBody))
-    if strings.EqualFold(bodyStr, "OK") || strings.Contains(strings.ToLower(bodyStr), `"success":true`) {
-        return nil
-    }
+	// 3. Replicate browser deletion behavior gathered from the HAR log
+	// Step 1: POST to the preliminary layout delete files gate to set state context
+	_, _ = f.postFormWithToken(ctx, "/action/fileDetails/deleteFiles", map[string]string{
+		"chomikName": f.opt.Username,
+		"folderId":   strconv.Itoa(folderId),
+		"Files":      strconv.Itoa(fileId),
+	})
 
-    if strings.Contains(strings.ToLower(bodyStr), "not found") || strings.Contains(strings.ToLower(bodyStr), "nie znaleziono") {
-        return fs.ErrorObjectNotFound
-    }
+	// Step 2: POST to confirm and execute the absolute deletion action panel payload
+	respBody, err := f.postFormWithToken(ctx, "/action/FileDetails/DeleteFilesAction", map[string]string{
+		"ChomikName": f.opt.Username,
+		"FolderId":   strconv.Itoa(folderId),
+		"Files":      strconv.Itoa(fileId),
+		"FolderTo":   "0",
+	})
+	if err != nil {
+		return err
+	}
 
-    return fs.ErrorCantPurge
+	// 4. Validate the JSON envelope layout response text returned by the server
+	var serverResponse struct {
+		Type      string `json:"Type"`
+		IsSuccess bool   `json:"IsSuccess"`
+		Content   string `json:"Content"`
+	}
+
+	if err := json.Unmarshal(respBody, &serverResponse); err == nil {
+		if serverResponse.IsSuccess || strings.Contains(serverResponse.Content, "usunięte") {
+			fs.Debugf(f, "Successfully deleted file %s (ID: %d)", remote, fileId)
+			return nil
+		}
+	}
+
+	bodyStr := string(respBody)
+	if strings.Contains(strings.ToLower(bodyStr), "not found") || strings.Contains(strings.ToLower(bodyStr), "nie znaleziono") {
+		return fs.ErrorObjectNotFound
+	}
+
+	return fs.ErrorCantPurge
 }
 
 func (f *Fs) Mkdir(ctx context.Context, dir string) error {
