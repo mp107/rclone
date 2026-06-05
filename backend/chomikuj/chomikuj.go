@@ -816,6 +816,142 @@ func (f *Fs) Mkdir(ctx context.Context, dir string) error {
 	return nil
 }
 
+// DirMove moves or renames a directory context server-side
+func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string) error {
+	srcFs, ok := src.(*Fs)
+	if !ok {
+		return fs.ErrorCantDirMove
+	}
+
+	srcRemote = strings.Trim(srcRemote, "/")
+	dstRemote = strings.Trim(dstRemote, "/")
+
+	// Unify root prefixes with paths to generate full trajectory context
+	srcFullPath := strings.Trim(srcFs.root, "/")
+	if srcRemote != "" {
+		if srcFullPath != "" {
+			srcFullPath += "/" + srcRemote
+		} else {
+			srcFullPath = srcRemote
+		}
+	}
+
+	dstFullPath := strings.Trim(f.root, "/")
+	if dstRemote != "" {
+		if dstFullPath != "" {
+			dstFullPath += "/" + dstRemote
+		} else {
+			dstFullPath = dstRemote
+		}
+	}
+
+	if srcFullPath == "" || dstFullPath == "" {
+		return fmt.Errorf("cannot rename root directory context")
+	}
+
+	srcParts := strings.Split(srcFullPath, "/")
+	dstParts := strings.Split(dstFullPath, "/")
+
+	srcParent := ""
+	if len(srcParts) > 1 {
+		srcParent = strings.Join(srcParts[:len(srcParts)-1], "/")
+	}
+
+	dstParent := ""
+	dstName := dstFullPath
+	if len(dstParts) > 1 {
+		dstParent = strings.Join(dstParts[:len(dstParts)-1], "/")
+		dstName = dstParts[len(dstParts)-1]
+	}
+
+	// ChangeNameAction only handles renaming within the exact same parent folder
+	if srcParent != dstParent {
+		fs.Debugf(f, "Server-side moving directories between different parents is not supported; falling back to copy+delete")
+		return fs.ErrorCantDirMove
+	}
+
+	// Check if target directory already exists to satisfy rclone specification requirements
+	_, err := f.resolveFolderId(ctx, dstFullPath)
+	if err == nil {
+		return fs.ErrorDirExists
+	}
+
+	// Resolve the internal FolderId of the target directory being renamed
+	folderId, err := srcFs.resolveFolderId(ctx, srcFullPath)
+	if err != nil {
+		return fs.ErrorDirNotFound
+	}
+
+	// Ensure structural validation tokens are loaded
+	if f.token == "" {
+		if t, err := f.fetchToken(ctx); err == nil {
+			f.token = t
+		} else {
+			return err
+		}
+	}
+
+	// Assemble form variables explicitly matching your curl traces
+	vals := url.Values{}
+	vals.Set("ChomikName", f.opt.Username)
+	vals.Set("FolderId", strconv.Itoa(folderId))
+	vals.Set("FolderName", dstName)
+	vals.Set("__RequestVerificationToken", f.token)
+
+	req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/action/FolderOptions/ChangeNameAction", strings.NewReader(vals.Encode()))
+	if err != nil {
+		return err
+	}
+
+	// Apply core request headers extracted directly from your trace
+	req.Header.Set("Content-Type", formContentType)
+	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	req.Header.Set("Origin", baseURL)
+
+	// Dynamically build Referer following your folder tree trajectory structure
+	refererURL := baseURL + "/" + url.PathEscape(f.opt.Username)
+	if srcFullPath != "" {
+		for _, segment := range strings.Split(srcFullPath, "/") {
+			if segment != "" {
+				refererURL += "/" + url.PathEscape(segment)
+			}
+		}
+	}
+	req.Header.Set("Referer", refererURL)
+
+	// Execute transaction over connection layers
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+
+	fs.Debugf(f, "POST /action/FolderOptions/ChangeNameAction -> status %d body len=%d", resp.StatusCode, len(respBody))
+	fs.Debugf(f, "DirMove response body: %s", string(respBody))
+
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("directory rename failed with status code: %d", resp.StatusCode)
+	}
+
+	var serverResponse struct {
+		IsSuccess bool   `json:"IsSuccess"`
+		Content   string `json:"Content"`
+	}
+	if err := json.Unmarshal(respBody, &serverResponse); err == nil {
+		if !serverResponse.IsSuccess {
+			return fmt.Errorf("directory rename rejected by backend: %s", serverResponse.Content)
+		}
+	}
+
+	return nil
+}
+
 func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 	fullPath := strings.Trim(f.root, "/")
 	dir = strings.Trim(dir, "/")
