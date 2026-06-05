@@ -624,19 +624,25 @@ func (f *Fs) Mkdir(ctx context.Context, dir string) error {
 		return nil
 	}
 
-	// If there are nested paths (e.g. "Documents/Photos"), extract the terminal folder name.
-	// Chomikuj handles creation on a flat parent-child model.
+	// Isolate the parent directory path and the targeted terminal directory name
+	parentPath := ""
 	folderName := fullPath
-	if strings.Contains(folderName, "/") {
-		parts := strings.Split(folderName, "/")
-		folderName = parts[len(parts)-1]
+	if idx := strings.LastIndex(fullPath, "/"); idx != -1 {
+		parentPath = fullPath[:idx]
+		folderName = fullPath[idx+1:]
 	}
 
-	// 2. Submit the creation request to the remote endpoint
+	// Resolve the absolute layout directory path down to its structural numeric parent ID
+	parentFolderId, err := f.resolveFolderId(ctx, parentPath)
+	if err != nil {
+		return fs.ErrorDirNotFound
+	}
+
+	// 2. Submit the creation request to the remote endpoint targeting the verified parent ID
 	respBody, err := f.postFormWithToken(ctx, "/action/FolderOptions/NewFolderAction", map[string]string{
 		"ChomikName":           f.opt.Username, 
 		"FolderName":           folderName,
-		"FolderId":             "0", // Root context relative identifier tier
+		"FolderId":             strconv.Itoa(parentFolderId), // Pass the resolved numerical parent ID
 		"AdultContent":         "false",
 		"Password":             "",
 		"NewFolderSetPassword": "false",
