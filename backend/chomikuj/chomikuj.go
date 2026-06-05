@@ -545,6 +545,114 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 	return nil, fmt.Errorf("upload completed but backend failed to parse structural envelope verification payload")
 }
 
+// Move renames an object within the same directory context
+// Move renames an object within the same directory context
+func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+	chomikObj, ok := src.(*Object)
+	if !ok {
+		return nil, fs.ErrorCantMove
+	}
+
+	// Clean and parse source and destination trajectories
+	srcRemote := strings.Trim(src.Remote(), "/")
+	dstRemote := strings.Trim(remote, "/")
+
+	srcParts := strings.Split(srcRemote, "/")
+	dstParts := strings.Split(dstRemote, "/")
+
+	srcDir := ""
+	if len(srcParts) > 1 {
+		srcDir = strings.Join(srcParts[:len(srcParts)-1], "/")
+	}
+
+	dstDir := ""
+	dstName := dstRemote
+	if len(dstParts) > 1 {
+		dstDir = strings.Join(dstParts[:len(dstParts)-1], "/")
+		dstName = dstParts[len(dstParts)-1]
+	}
+
+	// EditNameAndDescAction only supports renaming within the same folder space
+	if srcDir != dstDir {
+		fs.Debugf(f, "Server-side moving between different directories is not supported; falling back to copy+delete")
+		return nil, fs.ErrorCantMove
+	}
+
+	// Chomikuj's API expects the name WITHOUT the file extension.
+	// The backend automatically preserves and appends the original extension.
+	nameToPost := dstName
+	if dotIdx := strings.LastIndex(dstName, "."); dotIdx != -1 {
+		nameToPost = dstName[:dotIdx]
+	}
+
+	// Ensure our operational verification token is valid and loaded
+	if f.token == "" {
+		if t, err := f.fetchToken(ctx); err == nil {
+			f.token = t
+		} else {
+			return nil, err
+		}
+	}
+
+	// Assemble query parameters matching your curl trace parameters explicitly
+	vals := url.Values{}
+	vals.Set("FileId", strconv.Itoa(chomikObj.fileId))
+	vals.Set("Name", nameToPost)
+	vals.Set("Description", "")
+	vals.Set("__RequestVerificationToken", f.token)
+
+	req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/action/FileDetails/EditNameAndDescAction", strings.NewReader(vals.Encode()))
+	if err != nil {
+		return nil, err
+	}
+
+	// Apply core request headers extracted directly from your trace parameters
+	req.Header.Set("Content-Type", formContentType)
+	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	req.Header.Set("Origin", baseURL)
+
+	// Dynamically assemble the Referer matching your parent folder routing layout
+	fullParentPath := strings.Trim(f.root, "/")
+	if srcDir != "" {
+		if fullParentPath != "" {
+			fullParentPath += "/" + srcDir
+		} else {
+			fullParentPath = srcDir
+		}
+	}
+	refererURL := baseURL + "/" + url.PathEscape(f.opt.Username)
+	if fullParentPath != "" {
+		refererURL += "/" + fullParentPath
+	}
+	req.Header.Set("Referer", refererURL)
+
+	// Transmit request transaction out over current connection layers
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	fs.Debugf(f, "POST /action/FileDetails/EditNameAndDescAction -> status %d body len=%d", resp.StatusCode, len(respBody))
+	fs.Debugf(f, "Rename response body: %s", string(respBody))
+
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("rename failed with status code: %d", resp.StatusCode)
+	}
+
+	// Update object state in place and return it
+	chomikObj.remote = remote
+	chomikObj.fileName = dstName
+
+	return chomikObj, nil
+}
+
 // -------------------- Remove / Mkdir / Rmdir --------------------
 func (f *Fs) Remove(ctx context.Context, remote string) error {
 	cleanRemote := strings.Trim(remote, "/")
