@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -25,6 +26,12 @@ import (
 
 const baseURL = "https://chomikuj.pl"
 
+type chomikSession struct {
+	jar      http.CookieJar
+	username string
+	token    string
+}
+
 var (
 	errRequestFailed = errors.New("request failed")
 	errTokenNotFound = errors.New("token not found")
@@ -32,6 +39,9 @@ var (
 	tokenRegex       = regexp.MustCompile(`__RequestVerificationToken(?:.*?)value=\"(.*?)\"`)
 	defaultUserAgent = "Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0"
 	formContentType  = "application/x-www-form-urlencoded"
+
+	sessionMu sync.Mutex
+	sessions  = make(map[string]*chomikSession)
 )
 
 // Fs implements fs.Fs
@@ -76,10 +86,20 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		return nil, err
 	}
 
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create cookie jar: %w", err)
+	sessionKey := opt.Username + "\x00" + opt.Password
+
+	sessionMu.Lock()
+	sess, exists := sessions[sessionKey]
+	if !exists {
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			sessionMu.Unlock()
+			return nil, fmt.Errorf("failed to create cookie jar: %w", err)
+		}
+		sess = &chomikSession{jar: jar}
+		sessions[sessionKey] = sess
 	}
+	sessionMu.Unlock()
 
 	f := &Fs{
 		name: name,
@@ -87,7 +107,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		opt:  opt,
 		client: &http.Client{
 			Timeout: 30 * time.Second,
-			Jar:     jar,
+			Jar:     sess.jar,
 		},
 	}
 
@@ -96,9 +116,20 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		CanHaveEmptyDirectories: true,
 	}).Fill(ctx, f)
 
-	if err := f.login(ctx); err != nil {
-		return nil, fmt.Errorf("login failed: %w", err)
+	// Authenticate sequentially only if a shared active session does not already exist
+	sessionMu.Lock()
+	if sess.username == "" {
+		if err := f.login(ctx); err != nil {
+			sessionMu.Unlock()
+			return nil, fmt.Errorf("login failed: %w", err)
+		}
+		sess.username = f.username
+		sess.token = f.token
+	} else {
+		f.username = sess.username
+		f.token = sess.token
 	}
+	sessionMu.Unlock()
 
 	// Intercept path configurations to distinguish files from directory roots upfront
 	if f.root != "" {
@@ -162,7 +193,12 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 		}
 	}
 
-	folderPath := "/" + url.PathEscape(f.opt.Username)
+	username := f.username
+	if username == "" {
+		username = f.opt.Username
+	}
+
+	folderPath := "/" + url.PathEscape(username)
 	if fullPath != "" {
 		for _, segment := range strings.Split(fullPath, "/") {
 			folderPath += "/" + url.PathEscape(segment)
@@ -482,8 +518,13 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 		return nil, fs.ErrorDirNotFound
 	}
 
+	username := f.username
+	if username == "" {
+		username = f.opt.Username
+	}
+
 	respBody, err := f.postFormWithToken(ctx, "/action/Upload/GetUrl", map[string]string{
-		"accountname": f.opt.Username,
+		"accountname": username,
 		"folderid":    strconv.Itoa(folderId),
 	})
 	if err != nil {
@@ -545,7 +586,6 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 	return nil, fmt.Errorf("upload completed but backend failed to parse structural envelope verification payload")
 }
 
-// Move renames an object within the same directory context
 // Move renames an object within the same directory context
 func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
 	chomikObj, ok := src.(*Object)
@@ -612,6 +652,11 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	req.Header.Set("Origin", baseURL)
 
+	username := f.username
+	if username == "" {
+		username = f.opt.Username
+	}
+
 	// Dynamically assemble the Referer matching your parent folder routing layout
 	fullParentPath := strings.Trim(f.root, "/")
 	if srcDir != "" {
@@ -621,7 +666,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 			fullParentPath = srcDir
 		}
 	}
-	refererURL := baseURL + "/" + url.PathEscape(f.opt.Username)
+	refererURL := baseURL + "/" + url.PathEscape(username)
 	if fullParentPath != "" {
 		refererURL += "/" + fullParentPath
 	}
@@ -697,9 +742,14 @@ func (f *Fs) Remove(ctx context.Context, remote string) error {
 		}
 	}
 
+	username := f.username
+	if username == "" {
+		username = f.opt.Username
+	}
+
 	// 4. Assemble standard payload variables structured matching your trace parameters explicitly
 	vals := url.Values{}
-	vals.Set("ChomikName", f.opt.Username)
+	vals.Set("ChomikName", username)
 	vals.Set("FolderId", strconv.Itoa(folderId))
 	vals.Set("FileId", strconv.Itoa(fileId))
 	vals.Set("FolderTo", "0")
@@ -715,7 +765,7 @@ func (f *Fs) Remove(ctx context.Context, remote string) error {
 	req.Header.Set("User-Agent", defaultUserAgent)
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 
-	refererURL := baseURL + "/" + url.PathEscape(f.opt.Username)
+	refererURL := baseURL + "/" + url.PathEscape(username)
 	if parentPath != "" {
 		refererURL += "/" + parentPath
 	}
@@ -786,8 +836,13 @@ func (f *Fs) Mkdir(ctx context.Context, dir string) error {
 		return fs.ErrorDirNotFound
 	}
 
+	username := f.username
+	if username == "" {
+		username = f.opt.Username
+	}
+
 	respBody, err := f.postFormWithToken(ctx, "/action/FolderOptions/NewFolderAction", map[string]string{
-		"ChomikName":           f.opt.Username,
+		"ChomikName":           username,
 		"FolderName":           folderName,
 		"FolderId":             strconv.Itoa(parentFolderId),
 		"AdultContent":         "false",
@@ -853,8 +908,10 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	dstParts := strings.Split(dstFullPath, "/")
 
 	srcParent := ""
+	srcName := srcFullPath
 	if len(srcParts) > 1 {
 		srcParent = strings.Join(srcParts[:len(srcParts)-1], "/")
+		srcName = srcParts[len(srcParts)-1]
 	}
 
 	dstParent := ""
@@ -864,25 +921,19 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		dstName = dstParts[len(dstParts)-1]
 	}
 
-	// ChangeNameAction only handles renaming within the exact same parent folder
-	if srcParent != dstParent {
-		fs.Debugf(f, "Server-side moving directories between different parents is not supported; falling back to copy+delete")
-		return fs.ErrorCantDirMove
-	}
-
 	// Check if target directory already exists to satisfy rclone specification requirements
 	_, err := f.resolveFolderId(ctx, dstFullPath)
 	if err == nil {
 		return fs.ErrorDirExists
 	}
 
-	// Resolve the internal FolderId of the target directory being renamed
-	folderId, err := srcFs.resolveFolderId(ctx, srcFullPath)
+	// Resolve the internal FolderId of the target directory using the shared destination instance
+	folderId, err := f.resolveFolderId(ctx, srcFullPath)
 	if err != nil {
 		return fs.ErrorDirNotFound
 	}
 
-	// Ensure structural validation tokens are loaded
+	// Ensure structural validation tokens are loaded on the active shared session context
 	if f.token == "" {
 		if t, err := f.fetchToken(ctx); err == nil {
 			f.token = t
@@ -891,61 +942,150 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		}
 	}
 
-	// Assemble form variables explicitly matching your curl traces
-	vals := url.Values{}
-	vals.Set("ChomikName", f.opt.Username)
-	vals.Set("FolderId", strconv.Itoa(folderId))
-	vals.Set("FolderName", dstName)
-	vals.Set("__RequestVerificationToken", f.token)
-
-	req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/action/FolderOptions/ChangeNameAction", strings.NewReader(vals.Encode()))
-	if err != nil {
-		return err
+	username := f.username
+	if username == "" {
+		username = f.opt.Username
 	}
 
-	// Apply core request headers extracted directly from your trace
-	req.Header.Set("Content-Type", formContentType)
-	req.Header.Set("User-Agent", defaultUserAgent)
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-	req.Header.Set("Origin", baseURL)
+	// Perform server-side movement / renaming operations depending on structural parent alignment context
+	if srcParent != dstParent {
+		// 1. Resolve the destination parent directory folder ID structure safely
+		dstParentFolderId, err := f.resolveFolderId(ctx, dstParent)
+		if err != nil {
+			return fs.ErrorDirNotFound
+		}
 
-	// Dynamically build Referer following your folder tree trajectory structure
-	refererURL := baseURL + "/" + url.PathEscape(f.opt.Username)
-	if srcFullPath != "" {
-		for _, segment := range strings.Split(srcFullPath, "/") {
-			if segment != "" {
-				refererURL += "/" + url.PathEscape(segment)
+		// 2. Build cross-parent folder moving payload trace parameters
+		vals := url.Values{}
+		vals.Set("ChomikName", username)
+		vals.Set("FolderId", strconv.Itoa(folderId))
+		vals.Set("FolderTo", strconv.Itoa(dstParentFolderId))
+		vals.Set("__RequestVerificationToken", f.token)
+
+		req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/action/FolderOptions/MoveFolderAction", strings.NewReader(vals.Encode()))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", formContentType)
+		req.Header.Set("User-Agent", defaultUserAgent)
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		req.Header.Set("Origin", baseURL)
+
+		refererURL := baseURL + "/" + url.PathEscape(username)
+		if srcFullPath != "" {
+			for _, segment := range strings.Split(srcFullPath, "/") {
+				if segment != "" {
+					refererURL += "/" + url.PathEscape(segment)
+				}
 			}
 		}
-	}
-	req.Header.Set("Referer", refererURL)
+		req.Header.Set("Referer", refererURL)
 
-	// Execute transaction over connection layers
-	resp, err := f.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
+		resp, err := f.client.Do(req)
+		if err != nil {
+			return err
+		}
+		respBody, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return err
+		}
 
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
+		fs.Debugf(f, "POST /action/FolderOptions/MoveFolderAction -> status %d body len=%d", resp.StatusCode, len(respBody))
+		if resp.StatusCode != 200 {
+			return fmt.Errorf("server-side directory move failed with status code: %d", resp.StatusCode)
+		}
 
-	fs.Debugf(f, "POST /action/FolderOptions/ChangeNameAction -> status %d body len=%d", resp.StatusCode, len(respBody))
-	fs.Debugf(f, "DirMove response body: %s", string(respBody))
+		// 3. If structural moving also renamed the terminal folder, apply a trailing naming adjustment transaction
+		if srcName != dstName {
+			valsRename := url.Values{}
+			valsRename.Set("ChomikName", username)
+			valsRename.Set("FolderId", strconv.Itoa(folderId))
+			valsRename.Set("FolderName", dstName)
+			valsRename.Set("__RequestVerificationToken", f.token)
 
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("directory rename failed with status code: %d", resp.StatusCode)
-	}
+			reqRename, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/action/FolderOptions/ChangeNameAction", strings.NewReader(valsRename.Encode()))
+			if err != nil {
+				return err
+			}
+			reqRename.Header.Set("Content-Type", formContentType)
+			reqRename.Header.Set("User-Agent", defaultUserAgent)
+			reqRename.Header.Set("X-Requested-With", "XMLHttpRequest")
+			reqRename.Header.Set("Origin", baseURL)
+			reqRename.Header.Set("Referer", refererURL)
 
-	var serverResponse struct {
-		IsSuccess bool   `json:"IsSuccess"`
-		Content   string `json:"Content"`
-	}
-	if err := json.Unmarshal(respBody, &serverResponse); err == nil {
-		if !serverResponse.IsSuccess {
-			return fmt.Errorf("directory rename rejected by backend: %s", serverResponse.Content)
+			respRename, err := f.client.Do(reqRename)
+			if err != nil {
+				return err
+			}
+			respRenameBody, err := io.ReadAll(respRename.Body)
+			respRename.Body.Close()
+			if err != nil {
+				return err
+			}
+
+			fs.Debugf(f, "POST /action/FolderOptions/ChangeNameAction (chained rename step) -> status %d body len=%d", respRename.StatusCode, len(respRenameBody))
+			if respRename.StatusCode != 200 {
+				return fmt.Errorf("server-side directory rename trailing step failed with status code: %d", respRename.StatusCode)
+			}
+		}
+	} else {
+		// Pure intra-parent directory rename operation matching traditional flow criteria
+		vals := url.Values{}
+		vals.Set("ChomikName", username)
+		vals.Set("FolderId", strconv.Itoa(folderId))
+		vals.Set("FolderName", dstName)
+		vals.Set("__RequestVerificationToken", f.token)
+
+		req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/action/FolderOptions/ChangeNameAction", strings.NewReader(vals.Encode()))
+		if err != nil {
+			return err
+		}
+
+		req.Header.Set("Content-Type", formContentType)
+		req.Header.Set("User-Agent", defaultUserAgent)
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		req.Header.Set("Origin", baseURL)
+
+		refererURL := baseURL + "/" + url.PathEscape(username)
+		if srcFullPath != "" {
+			for _, segment := range strings.Split(srcFullPath, "/") {
+				if segment != "" {
+					refererURL += "/" + url.PathEscape(segment)
+				}
+			}
+		}
+		req.Header.Set("Referer", refererURL)
+
+		resp, err := f.client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+
+		respBody, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return err
+		}
+
+		fs.Debugf(f, "POST /action/FolderOptions/ChangeNameAction -> status %d body len=%d", resp.StatusCode, len(respBody))
+		fs.Debugf(f, "DirMove response body: %s", string(respBody))
+
+		if resp.StatusCode != 200 {
+			return fmt.Errorf("directory rename failed with status code: %d", resp.StatusCode)
+		}
+
+		var serverResponse struct {
+			Type      string `json:"Type"`
+			Title     string `json:"Title"`
+			IsSuccess bool   `json:"IsSuccess"`
+			Content   string `json:"Content"`
+		}
+
+		if err := json.Unmarshal(respBody, &serverResponse); err == nil {
+			if !serverResponse.IsSuccess || serverResponse.Title == "Brak uprawnień" || strings.Contains(serverResponse.Content, "Nie masz wystarczających uprawnień") {
+				return fmt.Errorf("directory rename rejected by backend: %s (Title: %s)", strings.TrimSpace(serverResponse.Content), serverResponse.Title)
+			}
 		}
 	}
 
@@ -972,8 +1112,13 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 		return fs.ErrorDirNotFound
 	}
 
+	username := f.username
+	if username == "" {
+		username = f.opt.Username
+	}
+
 	respBody, err := f.postFormWithToken(ctx, "/action/FolderOptions/DeleteFolderAction", map[string]string{
-		"ChomikName": f.opt.Username,
+		"ChomikName": username,
 		"FolderId":   strconv.Itoa(folderId),
 	})
 	if err != nil {
@@ -999,14 +1144,17 @@ func (f *Fs) resolveFolderId(ctx context.Context, fullPath string) (int, error) 
 	currentId := 0
 
 	for i, segment := range parts {
-		parentPath := ""
-		if i > 0 {
-			parentPath = strings.Join(parts[:i], "/")
+		// Use the properly cased username fetched during login, fallback if empty
+		username := f.username
+		if username == "" {
+			username = f.opt.Username
 		}
 
-		folderPath := "/" + url.PathEscape(f.opt.Username)
-		if parentPath != "" {
-			folderPath += "/" + url.PathEscape(parentPath)
+		folderPath := "/" + url.PathEscape(username)
+		if i > 0 {
+			for _, pathSegment := range parts[:i] {
+				folderPath += "/" + url.PathEscape(pathSegment)
+			}
 		}
 
 		req, err := http.NewRequestWithContext(ctx, "GET", baseURL+folderPath, nil)
@@ -1021,6 +1169,11 @@ func (f *Fs) resolveFolderId(ctx context.Context, fullPath string) (int, error) 
 		}
 		b, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
+
+		// Extract and update the verification token to keep it completely fresh
+		if tokenMatch := tokenRegex.FindSubmatch(b); len(tokenMatch) >= 2 {
+			f.token = string(tokenMatch[1])
+		}
 
 		html := string(b)
 		fs.Debugf(f, "GET %s (resolveFolderId segment evaluation loop) -> status %d body len=%d", folderPath, resp.StatusCode, len(b))
@@ -1062,7 +1215,7 @@ type Object struct {
 }
 
 func (o *Object) String() string                        { return o.remote }
-func (o *Object) Fs() fs.Info                         { return o.fsys }
+func (o *Object) Fs() fs.Info                           { return o.fsys }
 func (o *Object) Remote() string                      { return o.remote }
 func (o *Object) Size() int64                           { return o.size }
 func (o *Object) ModTime(ctx context.Context) time.Time { return o.modTime }
@@ -1092,7 +1245,11 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 	reqGateway, err := http.NewRequestWithContext(ctx, "GET", gatewayURL, nil)
 	if err == nil {
 		reqGateway.Header.Set("User-Agent", defaultUserAgent)
-		reqGateway.Header.Set("Referer", baseURL+"/"+url.PathEscape(o.fsys.opt.Username))
+		username := o.fsys.username
+		if username == "" {
+			username = o.fsys.opt.Username
+		}
+		reqGateway.Header.Set("Referer", baseURL+"/"+url.PathEscape(username))
 
 		respGateway, err := o.fsys.client.Do(reqGateway)
 		if err == nil {
@@ -1120,7 +1277,11 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 		reqAjax.Header.Set("Content-Type", formContentType)
 		reqAjax.Header.Set("User-Agent", defaultUserAgent)
 		reqAjax.Header.Set("X-Requested-With", "XMLHttpRequest")
-		reqAjax.Header.Set("Referer", baseURL+"/"+url.PathEscape(o.fsys.opt.Username))
+		username := o.fsys.username
+		if username == "" {
+			username = o.fsys.opt.Username
+		}
+		reqAjax.Header.Set("Referer", baseURL+"/"+url.PathEscape(username))
 
 		respAjax, err := o.fsys.client.Do(reqAjax)
 		if err == nil {
@@ -1270,7 +1431,12 @@ func (f *Fs) fetchChomikName(ctx context.Context) (string, error) {
 }
 
 func (f *Fs) fetchToken(ctx context.Context) (string, error) {
-	req, _ := http.NewRequestWithContext(ctx, "GET", baseURL+"/"+url.PathEscape(f.opt.Username), nil)
+	username := f.username
+	if username == "" {
+		username = f.opt.Username
+	}
+
+	req, _ := http.NewRequestWithContext(ctx, "GET", baseURL+"/"+url.PathEscape(username), nil)
 	req.Header.Set("User-Agent", defaultUserAgent)
 	resp, err := f.client.Do(req)
 	if err != nil {
@@ -1278,7 +1444,7 @@ func (f *Fs) fetchToken(ctx context.Context) (string, error) {
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
-	fs.Debugf(f, "GET /%s (fetchToken fallback call) -> status %d body len=%d", f.opt.Username, resp.StatusCode, len(b))
+	fs.Debugf(f, "GET /%s (fetchToken fallback call) -> status %d body len=%d", username, resp.StatusCode, len(b))
 	m := tokenRegex.FindSubmatch(b)
 	if len(m) < 2 {
 		return "", errTokenNotFound
@@ -1287,7 +1453,12 @@ func (f *Fs) fetchToken(ctx context.Context) (string, error) {
 }
 
 func (f *Fs) getRootFolderId(ctx context.Context) (int, error) {
-	req, _ := http.NewRequestWithContext(ctx, "GET", baseURL+"/"+url.PathEscape(f.opt.Username), nil)
+	username := f.username
+	if username == "" {
+		username = f.opt.Username
+	}
+
+	req, _ := http.NewRequestWithContext(ctx, "GET", baseURL+"/"+url.PathEscape(username), nil)
 	req.Header.Set("User-Agent", defaultUserAgent)
 	resp, err := f.client.Do(req)
 	if err != nil {
