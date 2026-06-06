@@ -598,22 +598,28 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		return nil, fs.ErrorCantMove
 	}
 
-	// Unify roots and remotes into absolute trajectory contexts
+	// Harmonize roots and file parameters into deterministic absolute system trajectory paths
 	srcFullPath := strings.Trim(srcFs.root, "/")
-	if strings.Trim(src.Remote(), "/") != "" {
+	srcRemote := strings.Trim(src.Remote(), "/")
+	if srcFullPath == srcRemote || strings.HasSuffix(srcFullPath, "/"+srcRemote) {
+		// keep as is
+	} else if srcRemote != "" {
 		if srcFullPath != "" {
-			srcFullPath += "/" + strings.Trim(src.Remote(), "/")
+			srcFullPath += "/" + srcRemote
 		} else {
-			srcFullPath = strings.Trim(src.Remote(), "/")
+			srcFullPath = srcRemote
 		}
 	}
 
 	dstFullPath := strings.Trim(f.root, "/")
-	if strings.Trim(remote, "/") != "" {
+	dstRemote := strings.Trim(remote, "/")
+	if dstFullPath == dstRemote || strings.HasSuffix(dstFullPath, "/"+dstRemote) {
+		// keep as is
+	} else if dstRemote != "" {
 		if dstFullPath != "" {
-			dstFullPath += "/" + strings.Trim(remote, "/")
+			dstFullPath += "/" + dstRemote
 		} else {
-			dstFullPath = strings.Trim(remote, "/")
+			dstFullPath = dstRemote
 		}
 	}
 
@@ -755,6 +761,205 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	chomikObj.fileName = dstName
 
 	return chomikObj, nil
+}
+
+// Copy copies an object server-side to a target destination trajectory context path
+func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+	chomikObj, ok := src.(*Object)
+	if !ok {
+		return nil, fs.ErrorCantCopy
+	}
+
+	srcFs, ok := src.Fs().(*Fs)
+	if !ok {
+		return nil, fs.ErrorCantCopy
+	}
+
+	// Harmonize roots and file parameters into deterministic absolute system trajectory paths
+	srcFullPath := strings.Trim(srcFs.root, "/")
+	srcRemote := strings.Trim(src.Remote(), "/")
+	if srcFullPath == srcRemote || strings.HasSuffix(srcFullPath, "/"+srcRemote) {
+		// keep as is
+	} else if srcRemote != "" {
+		if srcFullPath != "" {
+			srcFullPath += "/" + srcRemote
+		} else {
+			srcFullPath = srcRemote
+		}
+	}
+
+	dstFullPath := strings.Trim(f.root, "/")
+	dstRemote := strings.Trim(remote, "/")
+	if dstFullPath == dstRemote || strings.HasSuffix(dstFullPath, "/"+dstRemote) {
+		// keep as is
+	} else if dstRemote != "" {
+		if dstFullPath != "" {
+			dstFullPath += "/" + dstRemote
+		} else {
+			dstFullPath = dstRemote
+		}
+	}
+
+	srcParts := strings.Split(srcFullPath, "/")
+	srcDir := ""
+	srcName := srcFullPath
+	if len(srcParts) > 1 {
+		srcDir = strings.Join(srcParts[:len(srcParts)-1], "/")
+		srcName = srcParts[len(srcParts)-1]
+	}
+
+	dstParts := strings.Split(dstFullPath, "/")
+	dstDir := ""
+	dstName := dstFullPath
+	if len(dstParts) > 1 {
+		dstDir = strings.Join(dstParts[:len(dstParts)-1], "/")
+		dstName = dstParts[len(dstParts)-1]
+	}
+
+	// Resolve the matching internal folder ID indexes for tracking calls
+	srcFolderId, err := f.resolveFolderId(ctx, srcDir)
+	if err != nil {
+		return nil, fs.ErrorDirNotFound
+	}
+
+	dstFolderId, err := f.resolveFolderId(ctx, dstDir)
+	if err != nil {
+		return nil, fs.ErrorDirNotFound
+	}
+
+	// Keep anti-forgery parsing context active and loaded
+	if f.token == "" {
+		if t, err := f.fetchToken(ctx); err == nil {
+			f.token = t
+		} else {
+			return nil, err
+		}
+	}
+
+	username := f.username
+	if username == "" {
+		username = f.opt.Username
+	}
+
+	// Build form structures explicitly matching the trace specifications
+	vals := url.Values{}
+	vals.Set("ChomikName", username)
+	vals.Set("FolderId", strconv.Itoa(srcFolderId))
+	vals.Set("FileId", strconv.Itoa(chomikObj.fileId))
+	vals.Set("FolderTo", strconv.Itoa(dstFolderId))
+	vals.Set("__RequestVerificationToken", f.token)
+
+	req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/action/FileDetails/CopyFileAction", strings.NewReader(vals.Encode()))
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Content-Type", formContentType)
+	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	req.Header.Set("Origin", baseURL)
+
+	refererURL := baseURL + "/" + url.PathEscape(username)
+	if srcDir != "" {
+		for _, segment := range strings.Split(srcDir, "/") {
+			if segment != "" {
+				refererURL += "/" + url.PathEscape(segment)
+			}
+		}
+	}
+	req.Header.Set("Referer", refererURL)
+
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	respBody, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	fs.Debugf(f, "POST /action/FileDetails/CopyFileAction -> status %d body len=%d", resp.StatusCode, len(respBody))
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("server-side file duplication check rejected with status: %d", resp.StatusCode)
+	}
+
+	// Search the destination parent folder workspace to capture the new unique FileId context wrapper
+	tempFs := *f
+	tempFs.root = ""
+	entries, err := tempFs.List(ctx, dstDir)
+	if err != nil {
+		return nil, err
+	}
+
+	var copiedObj *Object
+	for _, entry := range entries {
+		if obj, ok := entry.(*Object); ok {
+			if obj.fileName == srcName {
+				copiedObj = obj
+				break
+			}
+		}
+	}
+
+	if copiedObj == nil {
+		return nil, fmt.Errorf("file copy executed successfully but system failed to look up the newly spawned index entry layer")
+	}
+
+	// Trigger trailing structural modification steps if target mapping layout edits the terminal string filename
+	if srcName != dstName {
+		nameToPost := dstName
+		if dotIdx := strings.LastIndex(dstName, "."); dotIdx != -1 {
+			nameToPost = dstName[:dotIdx]
+		}
+
+		valsRename := url.Values{}
+		valsRename.Set("FileId", strconv.Itoa(copiedObj.fileId))
+		valsRename.Set("Name", nameToPost)
+		valsRename.Set("Description", "")
+		valsRename.Set("__RequestVerificationToken", f.token)
+
+		reqRename, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/action/FileDetails/EditNameAndDescAction", strings.NewReader(valsRename.Encode()))
+		if err != nil {
+			return nil, err
+		}
+		reqRename.Header.Set("Content-Type", formContentType)
+		reqRename.Header.Set("User-Agent", defaultUserAgent)
+		reqRename.Header.Set("X-Requested-With", "XMLHttpRequest")
+		reqRename.Header.Set("Origin", baseURL)
+
+		dstRefererURL := baseURL + "/" + url.PathEscape(username)
+		if dstDir != "" {
+			for _, segment := range strings.Split(dstDir, "/") {
+				if segment != "" {
+					dstRefererURL += "/" + url.PathEscape(segment)
+				}
+			}
+		}
+		reqRename.Header.Set("Referer", dstRefererURL)
+
+		respRename, err := f.client.Do(reqRename)
+		if err != nil {
+			return nil, err
+		}
+		respRenameBody, err := io.ReadAll(respRename.Body)
+		respRename.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+
+		fs.Debugf(f, "POST /action/FileDetails/EditNameAndDescAction (chained copy rename step) -> status %d body len=%d", respRename.StatusCode, len(respRenameBody))
+		if respRename.StatusCode != 200 {
+			return nil, fmt.Errorf("trailing name alternation transaction returned unexpected status: %d", respRename.StatusCode)
+		}
+
+		copiedObj.fileName = dstName
+	}
+
+	copiedObj.fsys = f
+	copiedObj.remote = remote
+
+	return copiedObj, nil
 }
 
 // -------------------- Remove / Mkdir / Rmdir --------------------
