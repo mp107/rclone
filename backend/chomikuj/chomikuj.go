@@ -892,12 +892,61 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		return nil, err
 	}
 
+	// Try to extract the newly spawned tracking file identifier directly from the server's payload response
+	var serverResponse struct {
+		Id        int  `json:"Id"`
+		FileId    int  `json:"FileId"`
+		IsSuccess bool `json:"IsSuccess"`
+	}
+	_ = json.Unmarshal(respBody, &serverResponse)
+
+	targetId := serverResponse.Id
+	if targetId == 0 {
+		targetId = serverResponse.FileId
+	}
+
 	var copiedObj *Object
-	for _, entry := range entries {
-		if obj, ok := entry.(*Object); ok {
-			if obj.fileName == srcName {
-				copiedObj = obj
-				break
+
+	// Strategy 1: Match by direct File ID tracking sequence if provided
+	if targetId != 0 {
+		for _, entry := range entries {
+			if obj, ok := entry.(*Object); ok {
+				if obj.fileId == targetId {
+					copiedObj = obj
+					break
+				}
+			}
+		}
+	}
+
+	// Strategy 2: Heuristic fallback context loop matching
+	if copiedObj == nil {
+		for _, entry := range entries {
+			if obj, ok := entry.(*Object); ok {
+				if srcFolderId != dstFolderId {
+					// Different folders: name must align completely with original terminal identity
+					if obj.fileName == srcName {
+						copiedObj = obj
+						break
+					}
+				} else {
+					// Same folder copy: ensure we completely bypass the original active file identity
+					if obj.fileId != chomikObj.fileId {
+						ext := ""
+						base := srcName
+						if dotIdx := strings.LastIndex(srcName, "."); dotIdx != -1 {
+							base = srcName[:dotIdx]
+							ext = srcName[dotIdx:]
+						}
+						// Match if it shares the common base structure prefix and tail extensions layout safely
+						if strings.HasPrefix(obj.fileName, base) && strings.HasSuffix(obj.fileName, ext) {
+							// In case of multiple historic suffix targets, choose the newest one (highest ID sequence)
+							if copiedObj == nil || obj.fileId > copiedObj.fileId {
+								copiedObj = obj
+							}
+						}
+					}
+				}
 			}
 		}
 	}
