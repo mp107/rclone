@@ -4,7 +4,6 @@ package chomikuj_test
 import (
 	"testing"
 
-	"github.com/rclone/rclone/backend/chomikuj"
 	"github.com/rclone/rclone/fstest/fstests"
 )
 
@@ -12,6 +11,6 @@ import (
 func TestIntegration(t *testing.T) {
 	fstests.Run(t, &fstests.Opt{
 		RemoteName: "TestChomikuj:",
-		NilObject:  (*box.Object)(nil),
+		NilObject:  (*Object)(nil),
 	})
 }
